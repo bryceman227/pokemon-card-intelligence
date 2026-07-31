@@ -1,0 +1,20 @@
+services:
+  pokemon-market:
+    build: .
+    ports:
+      - "8000:8000"
+    environment:
+      TOKEN_SECRET: ${TOKEN_SECRET:-replace-this-with-a-long-random-secret}
+      ADMIN_TOKEN: ${ADMIN_TOKEN:-local-admin}
+      RATE_LIMIT_PER_MINUTE: ${RATE_LIMIT_PER_MINUTE:-180}
+    volumes:
+      - pokemon_market_data:/data
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/api/health')"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 20s
+volumes:
+  pokemon_market_data:

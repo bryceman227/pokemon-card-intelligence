@@ -1,0 +1,544 @@
+from __future__ import annotations
+
+import asyncio
+import math
+import sqlite3
+import statistics
+import json
+import requests
+import threading
+import os
+import time
+import hmac
+import hashlib
+import secrets
+import base64
+from collections import defaultdict
+from dataclasses import asdict
+from datetime import datetime, timedelta
+from pathlib import Path
+from typing import Literal
+
+from fastapi import FastAPI, HTTPException, Query, Depends, Header, Request
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import FileResponse
+from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel, Field
+
+from core import APP_DIR, Card, CatalogDB, PublicDataClient, Sale, SalesHistoryDB
+
+APP_DIR.mkdir(parents=True, exist_ok=True)
+catalog = CatalogDB(APP_DIR / "catalog.sqlite3")
+history = SalesHistoryDB(APP_DIR / "sales_history.sqlite3")
+client = PublicDataClient()
+
+app = FastAPI(title="Pokémon Card Intelligence API", version="1.0.0-rc1")
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["*"], allow_credentials=False,
+    allow_methods=["GET", "POST", "PUT", "DELETE"], allow_headers=["*"],
+)
+FRONTEND = Path(__file__).resolve().parent.parent / "frontend"
+
+_rate_lock=threading.Lock(); _rate_hits:dict[str,list[float]]={}
+@app.middleware("http")
+async def basic_rate_limit(request:Request,call_next):
+    if request.url.path.startswith("/api/"):
+        key=request.client.host if request.client else "unknown"; now=time.time(); window=60; limit=int(os.getenv("RATE_LIMIT_PER_MINUTE","180"))
+        with _rate_lock:
+            hits=[t for t in _rate_hits.get(key,[]) if now-t<window]
+            if len(hits)>=limit:
+                from fastapi.responses import JSONResponse
+                return JSONResponse({"detail":"Too many requests. Try again shortly."},status_code=429)
+            hits.append(now);_rate_hits[key]=hits
+    response=await call_next(request)
+    response.headers["X-Content-Type-Options"]="nosniff"
+    response.headers["X-Frame-Options"]="DENY"
+    response.headers["Referrer-Policy"]="strict-origin-when-cross-origin"
+    return response
+
+
+class UserDataDB:
+    """Local account-aware store. Designed so tables can later migrate to PostgreSQL."""
+    def __init__(self, path: Path):
+        self.conn = sqlite3.connect(path, check_same_thread=False)
+        self.conn.row_factory = sqlite3.Row
+        self.lock = threading.Lock()
+        with self.conn:
+            self.conn.executescript("""
+                CREATE TABLE IF NOT EXISTS users (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT, email TEXT UNIQUE NOT NULL,
+                    password_hash TEXT NOT NULL, display_name TEXT NOT NULL DEFAULT '',
+                    role TEXT NOT NULL DEFAULT 'user', created_at TEXT NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS watchlist_v2 (
+                    user_id INTEGER NOT NULL, card_id TEXT NOT NULL, target_price REAL, notes TEXT DEFAULT '',
+                    created_at TEXT NOT NULL, PRIMARY KEY(user_id, card_id)
+                );
+                CREATE TABLE IF NOT EXISTS portfolio_v2 (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT, user_id INTEGER NOT NULL, card_id TEXT NOT NULL,
+                    market TEXT NOT NULL DEFAULT 'Near Mint', quantity INTEGER NOT NULL DEFAULT 1,
+                    cost_basis REAL NOT NULL DEFAULT 0, notes TEXT DEFAULT '', acquired_at TEXT DEFAULT '',
+                    created_at TEXT NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS card_details_cache (
+                    card_id TEXT PRIMARY KEY, payload TEXT NOT NULL, fetched_at TEXT NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS search_history_v2 (
+                    user_id INTEGER NOT NULL, card_id TEXT NOT NULL, viewed_at TEXT NOT NULL,
+                    view_count INTEGER NOT NULL DEFAULT 1, PRIMARY KEY(user_id, card_id)
+                );
+                CREATE TABLE IF NOT EXISTS deal_checks (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT, user_id INTEGER NOT NULL, card_id TEXT NOT NULL,
+                    market TEXT NOT NULL, listing_price REAL NOT NULL, shipping REAL NOT NULL DEFAULT 0,
+                    fees REAL NOT NULL DEFAULT 0, market_median REAL, estimated_profit REAL, roi_percent REAL,
+                    listing_url TEXT DEFAULT '', created_at TEXT NOT NULL
+                );
+            """)
+
+    def create_user(self, email, password_hash, display_name):
+        with self.lock, self.conn:
+            try:
+                cur=self.conn.execute("INSERT INTO users(email,password_hash,display_name,created_at) VALUES(?,?,?,?)",
+                    (email.lower().strip(),password_hash,display_name.strip(),datetime.now().isoformat(timespec='seconds')))
+                return int(cur.lastrowid)
+            except sqlite3.IntegrityError:
+                raise HTTPException(409, "An account with that email already exists")
+    def user_by_email(self,email): return self.conn.execute("SELECT * FROM users WHERE email=?",(email.lower().strip(),)).fetchone()
+    def user_by_id(self,user_id): return self.conn.execute("SELECT * FROM users WHERE id=?",(user_id,)).fetchone()
+    def watchlist(self,user_id): return [dict(r) for r in self.conn.execute("SELECT * FROM watchlist_v2 WHERE user_id=? ORDER BY created_at DESC",(user_id,))]
+    def upsert_watch(self,user_id,card_id,target_price,notes):
+        with self.lock,self.conn:self.conn.execute("""INSERT INTO watchlist_v2(user_id,card_id,target_price,notes,created_at) VALUES(?,?,?,?,?)
+            ON CONFLICT(user_id,card_id) DO UPDATE SET target_price=excluded.target_price,notes=excluded.notes""",
+            (user_id,card_id,target_price,notes,datetime.now().isoformat(timespec='seconds')))
+    def remove_watch(self,user_id,card_id):
+        with self.lock,self.conn:self.conn.execute("DELETE FROM watchlist_v2 WHERE user_id=? AND card_id=?",(user_id,card_id))
+    def portfolio(self,user_id): return [dict(r) for r in self.conn.execute("SELECT * FROM portfolio_v2 WHERE user_id=? ORDER BY id DESC",(user_id,))]
+    def add_holding(self,user_id,card_id,market,quantity,cost_basis,notes,acquired_at):
+        with self.lock,self.conn:
+            cur=self.conn.execute("""INSERT INTO portfolio_v2(user_id,card_id,market,quantity,cost_basis,notes,acquired_at,created_at) VALUES(?,?,?,?,?,?,?,?)""",
+                (user_id,card_id,market,quantity,cost_basis,notes,acquired_at,datetime.now().isoformat(timespec='seconds')));return int(cur.lastrowid)
+    def remove_holding(self,user_id,holding_id):
+        with self.lock,self.conn:self.conn.execute("DELETE FROM portfolio_v2 WHERE id=? AND user_id=?",(holding_id,user_id))
+    def cached_details(self,card_id,max_age_days=30):
+        row=self.conn.execute("SELECT payload,fetched_at FROM card_details_cache WHERE card_id=?",(card_id,)).fetchone()
+        if not row:return None
+        try:
+            if (datetime.now()-datetime.fromisoformat(row['fetched_at'])).days>max_age_days:return None
+            return json.loads(row['payload'])
+        except Exception:return None
+    def save_details(self,card_id,payload):
+        with self.lock,self.conn:self.conn.execute("""INSERT INTO card_details_cache(card_id,payload,fetched_at) VALUES(?,?,?)
+            ON CONFLICT(card_id) DO UPDATE SET payload=excluded.payload,fetched_at=excluded.fetched_at""",
+            (card_id,json.dumps(payload),datetime.now().isoformat(timespec='seconds')))
+    def record_search(self,user_id,card_id):
+        with self.lock,self.conn:self.conn.execute("""INSERT INTO search_history_v2(user_id,card_id,viewed_at,view_count) VALUES(?,?,?,1)
+            ON CONFLICT(user_id,card_id) DO UPDATE SET viewed_at=excluded.viewed_at,view_count=search_history_v2.view_count+1""",
+            (user_id,card_id,datetime.now().isoformat(timespec='seconds')))
+    def recent_searches(self,user_id,limit=8): return [dict(r) for r in self.conn.execute("SELECT * FROM search_history_v2 WHERE user_id=? ORDER BY viewed_at DESC LIMIT ?",(user_id,limit))]
+    def clear_searches(self,user_id):
+        with self.lock,self.conn:self.conn.execute("DELETE FROM search_history_v2 WHERE user_id=?",(user_id,))
+    def add_deal(self,user_id,data):
+        with self.lock,self.conn:
+            cur=self.conn.execute("""INSERT INTO deal_checks(user_id,card_id,market,listing_price,shipping,fees,market_median,estimated_profit,roi_percent,listing_url,created_at) VALUES(?,?,?,?,?,?,?,?,?,?,?)""",
+                (user_id,data['card_id'],data['market'],data['listing_price'],data['shipping'],data['fees'],data['market_median'],data['estimated_profit'],data['roi_percent'],data.get('listing_url',''),datetime.now().isoformat(timespec='seconds')));return int(cur.lastrowid)
+    def deals(self,user_id): return [dict(r) for r in self.conn.execute("SELECT * FROM deal_checks WHERE user_id=? ORDER BY id DESC LIMIT 100",(user_id,))]
+
+userdb = UserDataDB(APP_DIR / "user_data.sqlite3")
+
+TOKEN_SECRET=os.getenv("TOKEN_SECRET") or "change-me-before-public-launch"
+ADMIN_TOKEN=os.getenv("ADMIN_TOKEN") or "local-admin"
+TOKEN_TTL=60*60*24*14
+
+def _b64(data: bytes)->str:return base64.urlsafe_b64encode(data).decode().rstrip("=")
+def hash_password(password:str)->str:
+    salt=secrets.token_bytes(16); digest=hashlib.pbkdf2_hmac("sha256",password.encode(),salt,240000)
+    return f"pbkdf2_sha256$240000${_b64(salt)}${_b64(digest)}"
+def verify_password(password:str,stored:str)->bool:
+    try:
+        _,rounds,salt,digest=stored.split("$"); salt_b=base64.urlsafe_b64decode(salt+"=="); expected=base64.urlsafe_b64decode(digest+"==")
+        actual=hashlib.pbkdf2_hmac("sha256",password.encode(),salt_b,int(rounds)); return hmac.compare_digest(actual,expected)
+    except Exception:return False
+def issue_token(user_id:int)->str:
+    payload=f"{user_id}:{int(time.time())+TOKEN_TTL}"; sig=hmac.new(TOKEN_SECRET.encode(),payload.encode(),hashlib.sha256).hexdigest(); return _b64(payload.encode())+"."+sig
+def current_user(authorization:str|None=Header(default=None)):
+    if not authorization or not authorization.startswith("Bearer "):raise HTTPException(401,"Sign in required")
+    try:
+        token=authorization[7:]; enc,sig=token.split(".",1); payload=base64.urlsafe_b64decode(enc+"==").decode(); expected=hmac.new(TOKEN_SECRET.encode(),payload.encode(),hashlib.sha256).hexdigest()
+        if not hmac.compare_digest(sig,expected):raise ValueError
+        uid,exp=payload.split(":");
+        if int(exp)<time.time():raise HTTPException(401,"Session expired")
+        row=userdb.user_by_id(int(uid));
+        if not row:raise ValueError
+        return dict(row)
+    except HTTPException:raise
+    except Exception:raise HTTPException(401,"Invalid session")
+
+
+
+class RefreshResponse(BaseModel):
+    cards: int
+    last_updated: str
+
+class WatchRequest(BaseModel):
+    target_price: float | None = Field(default=None, ge=0)
+    notes: str = Field(default="", max_length=1000)
+
+class RegisterRequest(BaseModel):
+    email: str = Field(min_length=5,max_length=200)
+    password: str = Field(min_length=8,max_length=200)
+    display_name: str = Field(default="",max_length=80)
+class LoginRequest(BaseModel):
+    email: str
+    password: str
+class DealRequest(BaseModel):
+    card_id: str
+    market: str = "All Raw"
+    listing_price: float = Field(ge=0)
+    shipping: float = Field(default=0,ge=0)
+    fees: float = Field(default=0,ge=0)
+    listing_url: str = Field(default="",max_length=1000)
+
+class HoldingRequest(BaseModel):
+    card_id: str
+    market: str = Field(default="Near Mint", max_length=80)
+    quantity: int = Field(default=1, ge=1, le=100000)
+    cost_basis: float = Field(default=0, ge=0)
+    notes: str = Field(default="", max_length=1000)
+    acquired_at: str = Field(default="", max_length=30)
+
+
+def card_by_id(card_id: str) -> Card:
+    row = catalog.conn.execute("SELECT * FROM cards WHERE card_id=?", (card_id,)).fetchone()
+    if not row:
+        raise HTTPException(404, "Card not found")
+    return Card(**dict(row))
+
+
+def parse_price(value: str) -> float | None:
+    import re
+    match = re.search(r"\$?([0-9][0-9,]*(?:\.[0-9]{1,2})?)", value or "")
+    if not match: return None
+    try: return float(match.group(1).replace(",", ""))
+    except ValueError: return None
+
+
+def parse_date(value: str) -> datetime | None:
+    for fmt in ("%Y-%m-%d", "%b %d, %Y", "%m/%d/%Y"):
+        try: return datetime.strptime(value, fmt)
+        except (TypeError, ValueError): pass
+    return None
+
+
+def days_for_timeframe(tf: str) -> int:
+    return {"1w":7,"1m":30,"3m":90,"6m":180,"1y":365,"2y":730,"5y":1826,"all":36500}.get(tf,365)
+
+
+def market_key(s: Sale) -> str:
+    return f"{s.grade_company.upper()} {s.grade_value.strip() or 'Unknown'}" if s.grade_company else (s.condition or "Other / Unknown")
+
+
+def sale_matches_market(s: Sale, market: str) -> bool:
+    if market in ("all", "All Markets"): return True
+    if market == "All Raw": return not s.grade_company
+    if market == "All Graded": return bool(s.grade_company)
+    return market_key(s).lower() == market.lower()
+
+
+def bucket_start(dt: datetime, tf: str) -> datetime:
+    if tf == "1w": return datetime(dt.year,dt.month,dt.day)
+    if tf in ("1m","3m"): return dt-timedelta(days=dt.weekday())
+    if tf in ("6m","1y","2y"): return datetime(dt.year,dt.month,1)
+    if tf == "5y": return datetime(dt.year,((dt.month-1)//3)*3+1,1)
+    return datetime(dt.year,1,1)
+
+
+def label_for_bucket(dt: datetime, tf: str) -> str:
+    if tf in ("1w","1m","3m"): return dt.strftime("%b %d")
+    if tf in ("6m","1y","2y"): return dt.strftime("%b %Y")
+    if tf == "5y": return f"Q{((dt.month-1)//3)+1} {dt.year}"
+    return str(dt.year)
+
+
+def summarize(values: list[float]) -> dict:
+    if not values: return {"sales":0,"average":None,"median":None,"low":None,"high":None,"range":None,"volatility":None}
+    avg=statistics.fmean(values)
+    volatility=(statistics.pstdev(values)/avg*100) if len(values)>1 and avg else 0
+    return {"sales":len(values),"average":round(avg,2),"median":round(statistics.median(values),2),
+            "low":round(min(values),2),"high":round(max(values),2),"range":round(max(values)-min(values),2),
+            "volatility":round(volatility,1)}
+
+
+def trend_explanation(points: list[dict], sales_count: int, market: str) -> dict:
+    med=[p["median"] for p in points if p.get("median") is not None]
+    if len(med)<2:
+        return {"direction":"Insufficient data","change_percent":None,"confidence":"Low",
+                "text":f"Only {sales_count} matching sale(s) are available for {market}. Collect more sales before relying on a trend."}
+    first,last=med[0],med[-1]; change=((last-first)/first*100) if first else 0
+    direction="Rising" if change>8 else "Falling" if change<-8 else "Mostly stable"
+    confidence="Higher" if sales_count>=30 and len(med)>=6 else "Moderate" if sales_count>=10 else "Low"
+    return {"direction":direction,"change_percent":round(change,1),"confidence":confidence,
+            "text":f"The {market} market is {direction.lower()}. Bucket median moved from ${first:,.2f} to ${last:,.2f} ({change:+.1f}%). This uses {sales_count} matching sales across {len(med)} periods, so confidence is {confidence.lower()}."}
+
+
+def analysis_payload(card_id: str, market: str, timeframe: str) -> dict:
+    sales=[s for s in history.get(card_id,days_for_timeframe(timeframe)) if sale_matches_market(s,market)]
+    valid=[(s,parse_date(s.date),parse_price(s.price)) for s in sales]
+    valid=[x for x in valid if x[1] is not None and x[2] is not None and math.isfinite(x[2])]
+    valid.sort(key=lambda x:x[1])
+    groups: dict[datetime,list[float]]=defaultdict(list)
+    for _,dt,price in valid: groups[bucket_start(dt,timeframe)].append(price)
+    points=[]
+    for bucket in sorted(groups): points.append({"date":bucket.strftime("%Y-%m-%d"),"label":label_for_bucket(bucket,timeframe),**summarize(groups[bucket])})
+    metrics=summarize([x[2] for x in valid])
+    breakdown: dict[str,list[float]]=defaultdict(list)
+    for sale,_,price in valid: breakdown[market_key(sale)].append(price)
+    return {"market":market,"timeframe":timeframe,"metrics":metrics,"outlook":trend_explanation(points,len(valid),market),
+            "points":points,"breakdown":[{"market":k,**summarize(v)} for k,v in sorted(breakdown.items())],
+            "sales":[asdict(s)|{"numeric_price":p} for s,_,p in sorted(valid,key=lambda x:x[1],reverse=True)],
+            "stored_total":history.count(card_id)}
+
+
+def snapshot(card_id: str, market: str="All Raw") -> dict:
+    payload=analysis_payload(card_id,market,"1y")
+    m=payload["metrics"]
+    return {"market":market,"median":m["median"],"average":m["average"],"sales":m["sales"],
+            "change_percent":payload["outlook"]["change_percent"],"direction":payload["outlook"]["direction"]}
+
+
+@app.post("/api/auth/register")
+def register(body:RegisterRequest):
+    uid=userdb.create_user(body.email,hash_password(body.password),body.display_name or body.email.split("@")[0])
+    row=userdb.user_by_id(uid); return {"token":issue_token(uid),"user":{"id":uid,"email":row["email"],"display_name":row["display_name"]}}
+@app.post("/api/auth/login")
+def login(body:LoginRequest):
+    row=userdb.user_by_email(body.email)
+    if not row or not verify_password(body.password,row["password_hash"]):raise HTTPException(401,"Incorrect email or password")
+    return {"token":issue_token(row["id"]),"user":{"id":row["id"],"email":row["email"],"display_name":row["display_name"]}}
+@app.get("/api/auth/me")
+def me(user=Depends(current_user)): return {"id":user["id"],"email":user["email"],"display_name":user["display_name"],"role":user["role"]}
+
+@app.get("/api/health")
+def health():
+    return {"status":"ok","version":"1.0.0-rc1","catalog_cards":catalog.count(),"catalog_updated":catalog.last_updated()}
+
+@app.get("/api/cards")
+def search_cards(name:str="",set_name:str=Query("",alias="set"),number:str="",limit:int=Query(100,ge=1,le=500)):
+    cards=catalog.search(name,set_name,number,limit)
+    return {"items":[asdict(c)|{"display":c.display} for c in cards],"count":len(cards)}
+
+
+@app.get("/api/suggest")
+def suggest_cards(q: str = "", limit: int = Query(12, ge=1, le=30)):
+    term = q.strip()
+    if len(term) < 2:
+        return {"items": []}
+    # Prefer exact names, then names beginning with the query, then substring matches.
+    like = f"%{term}%"
+    prefix = f"{term}%"
+    rows = catalog.conn.execute(
+        """SELECT * FROM cards
+           WHERE name LIKE ? OR set_name LIKE ?
+           ORDER BY
+             CASE WHEN lower(name)=lower(?) THEN 0
+                  WHEN name LIKE ? THEN 1
+                  WHEN set_name LIKE ? THEN 2 ELSE 3 END,
+             name, release_date DESC, set_name, number
+           LIMIT ?""",
+        (like, like, term, prefix, prefix, limit),
+    ).fetchall()
+    items=[]
+    for row in rows:
+        c=Card(**dict(row))
+        items.append(asdict(c)|{"display":c.display})
+    return {"items":items}
+
+def fetch_official_card_details(card_id: str) -> dict:
+    cached = userdb.cached_details(card_id)
+    if cached is not None:
+        return cached | {"cache": "hit"}
+    try:
+        response = requests.get(f"https://api.pokemontcg.io/v2/cards/{card_id}", timeout=25, headers={"User-Agent":"PokemonCardIntelligence/26"})
+        response.raise_for_status()
+        data = response.json().get("data", {})
+    except requests.RequestException as exc:
+        raise HTTPException(502, f"Official card details are temporarily unavailable: {exc}")
+    payload = {
+        "artist": data.get("artist") or "",
+        "hp": data.get("hp") or "",
+        "types": data.get("types") or [],
+        "supertype": data.get("supertype") or "",
+        "subtypes": data.get("subtypes") or [],
+        "evolves_from": data.get("evolvesFrom") or "",
+        "evolves_to": data.get("evolvesTo") or [],
+        "rules": data.get("rules") or [],
+        "ancient_trait": (data.get("ancientTrait") or {}).get("text", ""),
+        "attacks": data.get("attacks") or [],
+        "weaknesses": data.get("weaknesses") or [],
+        "resistances": data.get("resistances") or [],
+        "retreat_cost": data.get("retreatCost") or [],
+        "converted_retreat_cost": data.get("convertedRetreatCost"),
+        "legalities": data.get("legalities") or {},
+        "regulation_mark": data.get("regulationMark") or "",
+        "images": data.get("images") or {},
+        "tcgplayer_url": ((data.get("tcgplayer") or {}).get("url") or ""),
+        "cardmarket_url": ((data.get("cardmarket") or {}).get("url") or ""),
+    }
+    userdb.save_details(card_id, payload)
+    return payload | {"cache": "miss"}
+
+@app.get("/api/cards/{card_id}/details")
+async def card_details(card_id: str):
+    card_by_id(card_id)
+    return await asyncio.to_thread(fetch_official_card_details, card_id)
+
+@app.post("/api/recent-searches/{card_id}")
+def record_recent_search(card_id: str, user=Depends(current_user)):
+    card_by_id(card_id)
+    userdb.record_search(user["id"],card_id)
+    return {"ok": True}
+
+@app.get("/api/recent-searches")
+def recent_searches(limit: int = Query(8, ge=1, le=20), user=Depends(current_user)):
+    items=[]
+    for row in userdb.recent_searches(user["id"],limit):
+        try:
+            c=card_by_id(row["card_id"])
+        except HTTPException:
+            continue
+        items.append({"card": asdict(c), "viewed_at": row["viewed_at"], "view_count": row["view_count"]})
+    return {"items": items}
+
+@app.delete("/api/recent-searches")
+def clear_recent_searches(user=Depends(current_user)):
+    userdb.clear_searches(user["id"])
+    return {"ok": True}
+
+@app.get("/api/cards/{card_id}/related")
+def related_cards(card_id: str, limit: int = Query(18, ge=1, le=60)):
+    card=card_by_id(card_id)
+    rows=catalog.conn.execute(
+        """SELECT * FROM cards WHERE lower(name)=lower(?) AND card_id<>?
+           ORDER BY release_date DESC, set_name, CAST(number AS INTEGER), number LIMIT ?""",
+        (card.name, card_id, limit),
+    ).fetchall()
+    return {"items":[asdict(Card(**dict(r))) for r in rows]}
+
+@app.get("/api/cards/{card_id}")
+def get_card(card_id:str, authorization:str|None=Header(default=None)):
+    c=card_by_id(card_id); watched=False
+    if authorization:
+        try:
+            u=current_user(authorization); watched=any(x["card_id"]==card_id for x in userdb.watchlist(u["id"]))
+        except HTTPException: pass
+    return asdict(c)|{"display":c.display,"watched":watched}
+
+@app.post("/api/catalog/refresh",response_model=RefreshResponse)
+async def refresh_catalog(x_admin_token:str|None=Header(default=None)):
+    if x_admin_token!=ADMIN_TOKEN: raise HTTPException(403,"Admin token required")
+    def run():
+        cards=client.fetch_catalog(); catalog.replace_cards(cards); return len(cards)
+    count=await asyncio.to_thread(run)
+    return RefreshResponse(cards=count,last_updated=catalog.last_updated())
+
+@app.post("/api/cards/{card_id}/collect")
+async def collect_sales(card_id:str):
+    card=card_by_id(card_id)
+    def run():
+        sales,links=client.recent_sales(card,days=36500); history.merge(card.card_id,sales); return sales,links
+    sales,links=await asyncio.to_thread(run)
+    return {"fetched":len(sales),"stored":history.count(card.card_id),"links":links}
+
+@app.get("/api/cards/{card_id}/markets")
+def markets(card_id:str):
+    card_by_id(card_id); sales=history.get(card_id,36500); counts:dict[str,int]=defaultdict(int)
+    for s in sales: counts[market_key(s)]+=1
+    graded_prefix=("PSA ","BGS ","BECKETT ","CGC ","TAG ")
+    raw=["All Raw"]+sorted(k for k in counts if not k.startswith(graded_prefix))
+    graded=["All Graded"]+sorted(k for k in counts if k.startswith(graded_prefix))
+    return {"raw":raw,"graded":graded,"counts":counts,"total":len(sales)}
+
+@app.get("/api/cards/{card_id}/analysis")
+def analysis(card_id:str,market:str="All Raw",timeframe:Literal["1w","1m","3m","6m","1y","2y","5y","all"]="1y"):
+    card_by_id(card_id); return analysis_payload(card_id,market,timeframe)
+
+@app.get("/api/watchlist")
+def get_watchlist(user=Depends(current_user)):
+    items=[]
+    for row in userdb.watchlist(user["id"]):
+        try: c=card_by_id(row["card_id"])
+        except HTTPException: continue
+        snap=snapshot(c.card_id)
+        current=snap["median"]
+        target=row["target_price"]
+        items.append(row|{"card":asdict(c),"snapshot":snap,
+            "target_met":bool(current is not None and target is not None and current<=target)})
+    return {"items":items,"count":len(items)}
+
+@app.put("/api/watchlist/{card_id}")
+def put_watch(card_id:str, body:WatchRequest, user=Depends(current_user)):
+    card_by_id(card_id); userdb.upsert_watch(user["id"],card_id,body.target_price,body.notes); return {"ok":True}
+
+@app.delete("/api/watchlist/{card_id}")
+def delete_watch(card_id:str, user=Depends(current_user)):
+    userdb.remove_watch(user["id"],card_id); return {"ok":True}
+
+@app.get("/api/portfolio")
+def get_portfolio(user=Depends(current_user)):
+    items=[]; total_cost=0.0; total_value=0.0
+    for row in userdb.portfolio(user["id"]):
+        try: c=card_by_id(row["card_id"])
+        except HTTPException: continue
+        snap=snapshot(c.card_id,row["market"]); unit=snap["median"] or 0
+        cost=row["cost_basis"]*row["quantity"]; value=unit*row["quantity"]
+        total_cost+=cost; total_value+=value
+        items.append(row|{"card":asdict(c),"snapshot":snap,"estimated_value":round(value,2),
+                          "total_cost":round(cost,2),"gain_loss":round(value-cost,2)})
+    return {"items":items,"summary":{"holdings":len(items),"cost":round(total_cost,2),"value":round(total_value,2),
+            "gain_loss":round(total_value-total_cost,2),"return_percent":round((total_value-total_cost)/total_cost*100,1) if total_cost else None}}
+
+@app.post("/api/portfolio")
+def post_portfolio(body:HoldingRequest, user=Depends(current_user)):
+    card_by_id(body.card_id)
+    hid=userdb.add_holding(user["id"],body.card_id,body.market,body.quantity,body.cost_basis,body.notes,body.acquired_at)
+    return {"ok":True,"id":hid}
+
+@app.delete("/api/portfolio/{holding_id}")
+def delete_portfolio(holding_id:int, user=Depends(current_user)):
+    userdb.remove_holding(user["id"],holding_id); return {"ok":True}
+
+@app.post("/api/deals/evaluate")
+def evaluate_deal(body:DealRequest,user=Depends(current_user)):
+    card_by_id(body.card_id); snap=snapshot(body.card_id,body.market); median=snap["median"]
+    total=body.listing_price+body.shipping+body.fees
+    profit=round((median-total),2) if median is not None else None
+    roi=round(profit/total*100,1) if profit is not None and total else None
+    data={"card_id":body.card_id,"market":body.market,"listing_price":body.listing_price,"shipping":body.shipping,"fees":body.fees,"market_median":median,"estimated_profit":profit,"roi_percent":roi,"listing_url":body.listing_url}
+    data["id"]=userdb.add_deal(user["id"],data); return data
+@app.get("/api/deals")
+def get_deals(user=Depends(current_user)):
+    items=[]
+    for r in userdb.deals(user["id"]):
+        try:r["card"]=asdict(card_by_id(r["card_id"]))
+        except HTTPException:continue
+        items.append(r)
+    return {"items":items}
+
+@app.get("/api/dashboard")
+def dashboard(authorization:str|None=Header(default=None)):
+    wl=[];pf=[]
+    if authorization:
+        try:
+            u=current_user(authorization);wl=userdb.watchlist(u["id"]);pf=userdb.portfolio(u["id"])
+        except HTTPException:pass
+    return {"watchlist_count":len(wl),"holding_count":len(pf),"catalog_cards":catalog.count(),
+            "stored_sales":int(history.conn.execute("SELECT COUNT(*) FROM sales").fetchone()[0]),
+            "catalog_updated":catalog.last_updated()}
+
+app.mount("/assets",StaticFiles(directory=FRONTEND),name="assets")
+@app.get("/")
+def index(): return FileResponse(FRONTEND/"index.html")
+@app.get("/{path:path}")
+def spa(path:str):
+    candidate=FRONTEND/path
+    return FileResponse(candidate if candidate.exists() and candidate.is_file() else FRONTEND/"index.html")

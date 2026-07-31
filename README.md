@@ -1,0 +1,62 @@
+# Pokémon Card Intelligence — Launch Candidate RC1
+
+A Dockerized Pokémon card research application with exact-printing search, condition/grade market analysis, persistent sales history, local accounts, per-user watchlists and portfolios, and a listing deal evaluator.
+
+## Included
+
+- Official Pokémon TCG catalog refresh and exact-printing autocomplete
+- Card metadata, related printings, public-source collection, deduplication, and local history
+- Separate raw and graded market analysis with interactive charts
+- Account registration and sign-in with PBKDF2 password hashing and signed expiring sessions
+- Per-user recently viewed cards, watchlists, holdings, and deal checks
+- Admin-token protection for catalog refreshes
+- Basic API rate limiting and security headers
+- Docker health check, persistent data volume, backup script, smoke tests, GitHub Actions CI
+- Privacy and terms templates
+
+## Start locally
+
+1. Copy `.env.example` to `.env`.
+2. Change `TOKEN_SECRET` and `ADMIN_TOKEN` in `.env`.
+3. Run:
+
+```powershell
+docker compose up --build
+```
+
+4. Open `http://localhost:8000`.
+5. Create an account using **Sign in**.
+6. Click **Refresh catalog** and enter the `ADMIN_TOKEN` from `.env`.
+
+API documentation is available at `http://localhost:8000/docs`.
+
+## Create the Git repository
+
+From the project folder:
+
+```powershell
+.\scripts\init-git.ps1
+```
+
+Then create an empty GitHub repository, add it as the remote, and push the `main` branch.
+
+## Back up local data
+
+With the container running:
+
+```powershell
+.\scripts\backup.ps1
+```
+
+## Production boundary
+
+This release is suitable for local use, demos, and a controlled single-instance beta. Before a broad public launch:
+
+- Replace SQLite with managed PostgreSQL and formal migrations.
+- Store secrets in the hosting provider, never in Git.
+- Add verified email/password recovery or a managed identity provider.
+- Use a licensed or contract-compliant sales-data feed.
+- Add off-site backups, error monitoring, uptime monitoring, and audit logs.
+- Obtain legal review of the privacy policy, terms, branding, and data-source usage.
+
+The deal evaluator does not scrape active marketplace listings. It evaluates a listing entered by the user against locally preserved market data.
