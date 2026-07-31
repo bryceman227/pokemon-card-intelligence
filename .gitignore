@@ -1,9 +1,11 @@
 .env
+.venv/
+venv/
 __pycache__/
 *.pyc
+.pytest_cache/
 backups/
 .DS_Store
 .vscode/
 .idea/
 *.zip
-.pytest_cache/
