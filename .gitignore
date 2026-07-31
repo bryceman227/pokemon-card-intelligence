@@ -5,3 +5,5 @@ backups/
 .DS_Store
 .vscode/
 .idea/
+*.zip
+.pytest_cache/

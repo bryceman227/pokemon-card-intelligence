@@ -67,3 +67,8 @@ The deal evaluator does not scrape active marketplace listings. It evaluates a l
 This release adds a ranked `/api/search` endpoint, searchable mixed-token queries, rarity and series filters, reusable search facets, faster autocomplete powered by the same search engine, and browser-addressable card pages at `/card/<card-id>`.
 
 Examples: `Charizard 151`, `sv3 223`, `Rare Holo`, or `Base Set 4`.
+
+
+## Market Intelligence (Sprint 2)
+
+Card analysis now includes a transparent 0–100 research score derived from four visible components: liquidity, price stability, momentum, and data coverage. The score is deterministic and uses only the selected market, timeframe, and locally stored public sales. It is a research aid—not a prediction or financial advice.

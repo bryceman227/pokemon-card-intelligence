@@ -32,7 +32,7 @@ catalog = CatalogDB(APP_DIR / "catalog.sqlite3")
 history = SalesHistoryDB(APP_DIR / "sales_history.sqlite3")
 client = PublicDataClient()
 
-app = FastAPI(title="Pokémon Card Intelligence API", version="1.1.0")
+app = FastAPI(title="Pokémon Card Intelligence API", version="1.2.0")
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["*"], allow_credentials=False,
@@ -281,6 +281,86 @@ def trend_explanation(points: list[dict], sales_count: int, market: str) -> dict
             "text":f"The {market} market is {direction.lower()}. Bucket median moved from ${first:,.2f} to ${last:,.2f} ({change:+.1f}%). This uses {sales_count} matching sales across {len(med)} periods, so confidence is {confidence.lower()}."}
 
 
+
+
+def market_intelligence(points: list[dict], metrics: dict, outlook: dict) -> dict:
+    """Compute a transparent, rules-based market score from locally stored sales.
+
+    This is intentionally deterministic: every component is returned so the UI can
+    explain the score instead of presenting it as an opaque prediction.
+    """
+    sales = int(metrics.get("sales") or 0)
+    volatility = metrics.get("volatility")
+    change = outlook.get("change_percent")
+
+    # Liquidity rewards repeat transactions, with diminishing returns after 50 sales.
+    liquidity_score = min(100, round((sales / 50) * 100))
+
+    # Lower coefficient of variation is easier to price and therefore scores higher.
+    if volatility is None:
+        stability_score = 0
+    else:
+        stability_score = max(0, min(100, round(100 - float(volatility) * 2)))
+
+    # Moderate positive momentum is rewarded; extreme moves are capped.
+    if change is None:
+        momentum_score = 0
+    else:
+        momentum_score = max(0, min(100, round(50 + float(change) * 2)))
+
+    # Coverage reflects both transaction count and the number of populated periods.
+    populated_periods = len([p for p in points if p.get("median") is not None])
+    coverage_score = min(100, round(min(sales / 30, 1) * 70 + min(populated_periods / 8, 1) * 30))
+
+    score = round(
+        liquidity_score * 0.30
+        + stability_score * 0.25
+        + momentum_score * 0.25
+        + coverage_score * 0.20
+    )
+    score = max(0, min(100, score))
+
+    if sales < 3:
+        rating = "Insufficient data"
+    elif score >= 80:
+        rating = "Strong"
+    elif score >= 65:
+        rating = "Positive"
+    elif score >= 45:
+        rating = "Neutral"
+    elif score >= 30:
+        rating = "Cautious"
+    else:
+        rating = "High risk"
+
+    liquidity = "High" if sales >= 30 else "Moderate" if sales >= 10 else "Low"
+    risk = "Low" if stability_score >= 75 else "Moderate" if stability_score >= 45 else "High"
+    trend = outlook.get("direction") or "Insufficient data"
+
+    if sales < 3:
+        summary = "There are not enough matching sales to produce a dependable market assessment. Collect more public sales and verify condition-specific comparables."
+    else:
+        summary = (
+            f"This market is rated {rating.lower()} with {liquidity.lower()} liquidity and {risk.lower()} pricing risk. "
+            f"The observed trend is {trend.lower()}, based on {sales} matching sales across {populated_periods} populated periods."
+        )
+
+    return {
+        "score": score,
+        "rating": rating,
+        "trend": trend,
+        "liquidity": liquidity,
+        "risk": risk,
+        "summary": summary,
+        "components": {
+            "liquidity": liquidity_score,
+            "stability": stability_score,
+            "momentum": momentum_score,
+            "coverage": coverage_score,
+        },
+        "disclaimer": "Research indicator only—not financial advice. Scores depend on the accuracy, condition, and coverage of locally stored public sales.",
+    }
+
 def analysis_payload(card_id: str, market: str, timeframe: str) -> dict:
     sales=[s for s in history.get(card_id,days_for_timeframe(timeframe)) if sale_matches_market(s,market)]
     valid=[(s,parse_date(s.date),parse_price(s.price)) for s in sales]
@@ -293,7 +373,9 @@ def analysis_payload(card_id: str, market: str, timeframe: str) -> dict:
     metrics=summarize([x[2] for x in valid])
     breakdown: dict[str,list[float]]=defaultdict(list)
     for sale,_,price in valid: breakdown[market_key(sale)].append(price)
-    return {"market":market,"timeframe":timeframe,"metrics":metrics,"outlook":trend_explanation(points,len(valid),market),
+    outlook=trend_explanation(points,len(valid),market)
+    return {"market":market,"timeframe":timeframe,"metrics":metrics,"outlook":outlook,
+            "intelligence":market_intelligence(points,metrics,outlook),
             "points":points,"breakdown":[{"market":k,**summarize(v)} for k,v in sorted(breakdown.items())],
             "sales":[asdict(s)|{"numeric_price":p} for s,_,p in sorted(valid,key=lambda x:x[1],reverse=True)],
             "stored_total":history.count(card_id)}
@@ -320,7 +402,7 @@ def me(user=Depends(current_user)): return {"id":user["id"],"email":user["email"
 
 @app.get("/api/health")
 def health():
-    return {"status":"ok","version":"1.1.0","catalog_cards":catalog.count(),"catalog_updated":catalog.last_updated()}
+    return {"status":"ok","version":"1.2.0","catalog_cards":catalog.count(),"catalog_updated":catalog.last_updated()}
 
 @app.get("/api/cards")
 def search_cards(name:str="",set_name:str=Query("",alias="set"),number:str="",limit:int=Query(100,ge=1,le=500)):
