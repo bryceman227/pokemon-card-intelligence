@@ -32,7 +32,7 @@ catalog = CatalogDB(APP_DIR / "catalog.sqlite3")
 history = SalesHistoryDB(APP_DIR / "sales_history.sqlite3")
 client = PublicDataClient()
 
-app = FastAPI(title="Pokémon Card Intelligence API", version="1.3.0")
+app = FastAPI(title="Pokémon Card Intelligence API", version="1.4.0")
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["*"], allow_credentials=False,
@@ -329,44 +329,93 @@ def trend_explanation(points: list[dict], sales_count: int, market: str) -> dict
 
 
 
-def market_intelligence(points: list[dict], metrics: dict, outlook: dict) -> dict:
-    """Compute a transparent, rules-based market score from locally stored sales.
+def _clamp(value: float, low: float = 0, high: float = 100) -> float:
+    return max(low, min(high, value))
 
-    This is intentionally deterministic: every component is returned so the UI can
-    explain the score instead of presenting it as an opaque prediction.
+
+def _weighted_median(values: list[tuple[float, float]]) -> float | None:
+    """Return a weighted median for (value, weight) pairs."""
+    usable = sorted((float(v), max(0.0, float(w))) for v, w in values if math.isfinite(float(v)))
+    total = sum(w for _, w in usable)
+    if not usable or total <= 0:
+        return None
+    halfway = total / 2
+    running = 0.0
+    for value, weight in usable:
+        running += weight
+        if running >= halfway:
+            return value
+    return usable[-1][0]
+
+
+def market_intelligence(points: list[dict], metrics: dict, outlook: dict, sales: list[dict] | None = None) -> dict:
+    """Build a deterministic card-market research assessment.
+
+    Every score and valuation input is returned to the client. The model is not a
+    forecast: it summarizes liquidity, price dispersion, trend, recency, and data
+    coverage from the selected market and timeframe only.
     """
-    sales = int(metrics.get("sales") or 0)
+    sales = sales or []
+    count = int(metrics.get("sales") or 0)
     volatility = metrics.get("volatility")
     change = outlook.get("change_percent")
+    populated = [p for p in points if p.get("median") is not None]
 
-    # Liquidity rewards repeat transactions, with diminishing returns after 50 sales.
-    liquidity_score = min(100, round((sales / 50) * 100))
+    liquidity_score = round(_clamp((math.log1p(count) / math.log1p(60)) * 100)) if count else 0
+    stability_score = 0 if volatility is None else round(_clamp(100 - float(volatility) * 1.8))
+    momentum_score = 0 if change is None else round(_clamp(50 + float(change) * 1.6))
 
-    # Lower coefficient of variation is easier to price and therefore scores higher.
-    if volatility is None:
-        stability_score = 0
-    else:
-        stability_score = max(0, min(100, round(100 - float(volatility) * 2)))
+    coverage_count = min(count / 30, 1)
+    coverage_periods = min(len(populated) / 8, 1)
+    coverage_score = round((coverage_count * 0.7 + coverage_periods * 0.3) * 100)
 
-    # Moderate positive momentum is rewarded; extreme moves are capped.
-    if change is None:
-        momentum_score = 0
-    else:
-        momentum_score = max(0, min(100, round(50 + float(change) * 2)))
+    dated_prices: list[tuple[float, float]] = []
+    now = datetime.now()
+    for item in sales:
+        price = item.get("numeric_price")
+        dt = parse_date(str(item.get("date") or ""))
+        if price is None or dt is None:
+            continue
+        age_days = max(0, (now - dt).days)
+        weight = max(0.2, math.exp(-age_days / 180))
+        dated_prices.append((float(price), weight))
 
-    # Coverage reflects both transaction count and the number of populated periods.
-    populated_periods = len([p for p in points if p.get("median") is not None])
-    coverage_score = min(100, round(min(sales / 30, 1) * 70 + min(populated_periods / 8, 1) * 30))
+    recency_score = 0
+    if dated_prices:
+        recent_weight = sum(w for _, w in dated_prices)
+        recency_score = round(_clamp(recent_weight / max(1, count) * 100))
+
+    confidence_score = round(
+        liquidity_score * 0.35 + coverage_score * 0.35 + stability_score * 0.20 + recency_score * 0.10
+    )
+    if count < 3:
+        confidence_score = min(confidence_score, 24)
 
     score = round(
-        liquidity_score * 0.30
-        + stability_score * 0.25
+        liquidity_score * 0.25
+        + stability_score * 0.20
         + momentum_score * 0.25
-        + coverage_score * 0.20
+        + coverage_score * 0.15
+        + confidence_score * 0.15
     )
-    score = max(0, min(100, score))
+    score = round(_clamp(score))
 
-    if sales < 3:
+    baseline = _weighted_median(dated_prices)
+    if baseline is None:
+        baseline = metrics.get("median")
+    fair_value = None
+    valuation_range = {"low": None, "high": None}
+    if baseline is not None and count >= 3:
+        trend_adjustment = _clamp((float(change or 0) / 100) * 0.35, -0.12, 0.12)
+        confidence_shrink = confidence_score / 100
+        fair_value = round(float(baseline) * (1 + trend_adjustment * confidence_shrink), 2)
+        uncertainty = _clamp((float(volatility or 25) / 100) * (1.15 - confidence_shrink * 0.45), 0.08, 0.35)
+        valuation_range = {
+            "low": round(fair_value * (1 - uncertainty), 2),
+            "high": round(fair_value * (1 + uncertainty), 2),
+        }
+
+    if count < 3:
         rating = "Insufficient data"
     elif score >= 80:
         rating = "Strong"
@@ -379,32 +428,58 @@ def market_intelligence(points: list[dict], metrics: dict, outlook: dict) -> dic
     else:
         rating = "High risk"
 
-    liquidity = "High" if sales >= 30 else "Moderate" if sales >= 10 else "Low"
+    liquidity = "High" if count >= 30 else "Moderate" if count >= 10 else "Low"
     risk = "Low" if stability_score >= 75 else "Moderate" if stability_score >= 45 else "High"
+    confidence = "High" if confidence_score >= 75 else "Moderate" if confidence_score >= 45 else "Low"
     trend = outlook.get("direction") or "Insufficient data"
 
-    if sales < 3:
-        summary = "There are not enough matching sales to produce a dependable market assessment. Collect more public sales and verify condition-specific comparables."
+    safeguards = []
+    if count < 10:
+        safeguards.append("Fewer than 10 matching sales; one transaction can materially change the result.")
+    if len(populated) < 4:
+        safeguards.append("Limited period coverage; the observed trend may not represent a durable move.")
+    if volatility is not None and float(volatility) >= 35:
+        safeguards.append("High price dispersion; verify condition, grading company, and listing completeness.")
+    if fair_value is None:
+        safeguards.append("Fair value is withheld until at least three usable sales are available.")
+
+    if count < 3:
+        summary = "There are not enough matching sales to produce a dependable assessment or fair-value estimate."
     else:
+        value_text = f" Estimated fair value is ${fair_value:,.2f}." if fair_value is not None else ""
         summary = (
-            f"This market is rated {rating.lower()} with {liquidity.lower()} liquidity and {risk.lower()} pricing risk. "
-            f"The observed trend is {trend.lower()}, based on {sales} matching sales across {populated_periods} populated periods."
+            f"This selected market is rated {rating.lower()} with {liquidity.lower()} liquidity, "
+            f"{risk.lower()} pricing risk, and {confidence.lower()} data confidence. "
+            f"The observed trend is {trend.lower()} across {count} matching sales and {len(populated)} populated periods."
+            + value_text
         )
 
     return {
         "score": score,
+        "investment_score": score,
         "rating": rating,
         "trend": trend,
         "liquidity": liquidity,
         "risk": risk,
+        "confidence": confidence,
+        "confidence_score": confidence_score,
+        "fair_value": fair_value,
+        "valuation_range": valuation_range,
         "summary": summary,
+        "safeguards": safeguards,
         "components": {
             "liquidity": liquidity_score,
             "stability": stability_score,
             "momentum": momentum_score,
             "coverage": coverage_score,
+            "confidence": confidence_score,
         },
-        "disclaimer": "Research indicator only—not financial advice. Scores depend on the accuracy, condition, and coverage of locally stored public sales.",
+        "methodology": {
+            "score_weights": {"liquidity": 25, "stability": 20, "momentum": 25, "coverage": 15, "confidence": 15},
+            "fair_value_basis": "Recency-weighted median with a confidence-scaled, capped trend adjustment.",
+            "minimum_sales_for_fair_value": 3,
+        },
+        "disclaimer": "Research indicator only—not financial advice. Results depend on exact printing, condition, grade, fees, and the coverage of locally stored public sales.",
     }
 
 def analysis_payload(card_id: str, market: str, timeframe: str) -> dict:
@@ -421,7 +496,7 @@ def analysis_payload(card_id: str, market: str, timeframe: str) -> dict:
     for sale,_,price in valid: breakdown[market_key(sale)].append(price)
     outlook=trend_explanation(points,len(valid),market)
     return {"market":market,"timeframe":timeframe,"metrics":metrics,"outlook":outlook,
-            "intelligence":market_intelligence(points,metrics,outlook),
+            "intelligence":market_intelligence(points,metrics,outlook,[asdict(s)|{"numeric_price":p} for s,_,p in valid]),
             "points":points,"breakdown":[{"market":k,**summarize(v)} for k,v in sorted(breakdown.items())],
             "sales":[asdict(s)|{"numeric_price":p} for s,_,p in sorted(valid,key=lambda x:x[1],reverse=True)],
             "stored_total":history.count(card_id)}
