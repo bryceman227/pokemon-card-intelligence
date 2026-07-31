@@ -32,7 +32,7 @@ catalog = CatalogDB(APP_DIR / "catalog.sqlite3")
 history = SalesHistoryDB(APP_DIR / "sales_history.sqlite3")
 client = PublicDataClient()
 
-app = FastAPI(title="Pokémon Card Intelligence API", version="1.2.0")
+app = FastAPI(title="Pokémon Card Intelligence API", version="1.3.0")
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["*"], allow_credentials=False,
@@ -95,6 +95,25 @@ class UserDataDB:
                     listing_url TEXT DEFAULT '', created_at TEXT NOT NULL
                 );
             """)
+            # Forward-compatible additions for the Deal Finder. SQLite lacks
+            # IF NOT EXISTS for ADD COLUMN, so each migration is attempted safely.
+            for column, ddl in {
+                "tax": "REAL NOT NULL DEFAULT 0",
+                "resale_fee_rate": "REAL NOT NULL DEFAULT 0",
+                "outbound_shipping": "REAL NOT NULL DEFAULT 0",
+                "conservative_value": "REAL",
+                "net_resale": "REAL",
+                "discount_percent": "REAL",
+                "confidence": "TEXT DEFAULT ''",
+                "verdict": "TEXT DEFAULT ''",
+                "sales_count": "INTEGER NOT NULL DEFAULT 0",
+                "target_roi": "REAL NOT NULL DEFAULT 20",
+                "max_purchase_price": "REAL",
+            }.items():
+                try:
+                    self.conn.execute(f"ALTER TABLE deal_checks ADD COLUMN {column} {ddl}")
+                except sqlite3.OperationalError:
+                    pass
 
     def create_user(self, email, password_hash, display_name):
         with self.lock, self.conn:
@@ -140,9 +159,32 @@ class UserDataDB:
         with self.lock,self.conn:self.conn.execute("DELETE FROM search_history_v2 WHERE user_id=?",(user_id,))
     def add_deal(self,user_id,data):
         with self.lock,self.conn:
-            cur=self.conn.execute("""INSERT INTO deal_checks(user_id,card_id,market,listing_price,shipping,fees,market_median,estimated_profit,roi_percent,listing_url,created_at) VALUES(?,?,?,?,?,?,?,?,?,?,?)""",
-                (user_id,data['card_id'],data['market'],data['listing_price'],data['shipping'],data['fees'],data['market_median'],data['estimated_profit'],data['roi_percent'],data.get('listing_url',''),datetime.now().isoformat(timespec='seconds')));return int(cur.lastrowid)
-    def deals(self,user_id): return [dict(r) for r in self.conn.execute("SELECT * FROM deal_checks WHERE user_id=? ORDER BY id DESC LIMIT 100",(user_id,))]
+            cur=self.conn.execute("""INSERT INTO deal_checks(
+                user_id,card_id,market,listing_price,shipping,fees,market_median,
+                estimated_profit,roi_percent,listing_url,created_at,tax,resale_fee_rate,
+                outbound_shipping,conservative_value,net_resale,discount_percent,
+                confidence,verdict,sales_count,target_roi,max_purchase_price
+            ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                (user_id,data['card_id'],data['market'],data['listing_price'],data['shipping'],
+                 data['fees'],data['market_median'],data['estimated_profit'],data['roi_percent'],
+                 data.get('listing_url',''),datetime.now().isoformat(timespec='seconds'),
+                 data.get('tax',0),data.get('resale_fee_rate',0),data.get('outbound_shipping',0),
+                 data.get('conservative_value'),data.get('net_resale'),data.get('discount_percent'),
+                 data.get('confidence',''),data.get('verdict',''),data.get('sales_count',0),
+                 data.get('target_roi',20),data.get('max_purchase_price')))
+            return int(cur.lastrowid)
+    def deals(self,user_id,limit=100,verdict='',minimum_roi=None):
+        sql="SELECT * FROM deal_checks WHERE user_id=?"; params=[user_id]
+        if verdict:
+            sql += " AND verdict=?"; params.append(verdict)
+        if minimum_roi is not None:
+            sql += " AND roi_percent>=?"; params.append(minimum_roi)
+        sql += " ORDER BY id DESC LIMIT ?"; params.append(limit)
+        return [dict(r) for r in self.conn.execute(sql,params)]
+    def delete_deal(self,user_id,deal_id):
+        with self.lock,self.conn:
+            self.conn.execute("DELETE FROM deal_checks WHERE id=? AND user_id=?",(deal_id,user_id))
+
 
 userdb = UserDataDB(APP_DIR / "user_data.sqlite3")
 
@@ -195,9 +237,13 @@ class DealRequest(BaseModel):
     card_id: str
     market: str = "All Raw"
     listing_price: float = Field(ge=0)
-    shipping: float = Field(default=0,ge=0)
-    fees: float = Field(default=0,ge=0)
-    listing_url: str = Field(default="",max_length=1000)
+    shipping: float = Field(default=0, ge=0)
+    tax: float = Field(default=0, ge=0)
+    fees: float = Field(default=0, ge=0, description="Other buyer-side costs")
+    resale_fee_rate: float = Field(default=13.25, ge=0, le=50)
+    outbound_shipping: float = Field(default=5.0, ge=0)
+    target_roi: float = Field(default=20, ge=-100, le=1000)
+    listing_url: str = Field(default="", max_length=1000)
 
 class HoldingRequest(BaseModel):
     card_id: str
@@ -402,7 +448,7 @@ def me(user=Depends(current_user)): return {"id":user["id"],"email":user["email"
 
 @app.get("/api/health")
 def health():
-    return {"status":"ok","version":"1.2.0","catalog_cards":catalog.count(),"catalog_updated":catalog.last_updated()}
+    return {"status":"ok","version":"1.3.0","catalog_cards":catalog.count(),"catalog_updated":catalog.last_updated()}
 
 @app.get("/api/cards")
 def search_cards(name:str="",set_name:str=Query("",alias="set"),number:str="",limit:int=Query(100,ge=1,le=500)):
@@ -596,22 +642,102 @@ def post_portfolio(body:HoldingRequest, user=Depends(current_user)):
 def delete_portfolio(holding_id:int, user=Depends(current_user)):
     userdb.remove_holding(user["id"],holding_id); return {"ok":True}
 
+def deal_evaluation(card_id: str, market: str, listing_price: float, shipping: float = 0,
+                    tax: float = 0, fees: float = 0, resale_fee_rate: float = 13.25,
+                    outbound_shipping: float = 5.0, target_roi: float = 20) -> dict:
+    payload = analysis_payload(card_id, market, "1y")
+    metrics = payload["metrics"]
+    intelligence = payload["intelligence"]
+    median = metrics.get("median")
+    prices = sorted(float(x["numeric_price"]) for x in payload["sales"] if x.get("numeric_price") is not None)
+    conservative = None
+    if prices:
+        # Use the lower quartile when enough comparable sales exist; otherwise
+        # fall back to the lower of median and average for a cautious estimate.
+        if len(prices) >= 4:
+            conservative = round(statistics.quantiles(prices, n=4, method="inclusive")[0], 2)
+        else:
+            candidates = [v for v in (metrics.get("median"), metrics.get("average")) if v is not None]
+            conservative = round(min(candidates), 2) if candidates else None
+
+    total_cost = round(listing_price + shipping + tax + fees, 2)
+    fee_multiplier = max(0.0, 1 - resale_fee_rate / 100)
+    net_resale = round(conservative * fee_multiplier - outbound_shipping, 2) if conservative is not None else None
+    profit = round(net_resale - total_cost, 2) if net_resale is not None else None
+    roi = round(profit / total_cost * 100, 1) if profit is not None and total_cost > 0 else None
+    discount = round((median - total_cost) / median * 100, 1) if median and median > 0 else None
+    break_even_resale = round((total_cost + outbound_shipping) / fee_multiplier, 2) if fee_multiplier > 0 else None
+    required_net_multiple = 1 + target_roi / 100
+    max_total_cost = net_resale / required_net_multiple if net_resale is not None and required_net_multiple > 0 else None
+    max_purchase_price = round(max(0, max_total_cost - shipping - tax - fees), 2) if max_total_cost is not None else None
+
+    sales = int(metrics.get("sales") or 0)
+    volatility = metrics.get("volatility")
+    if sales >= 20 and (volatility is not None and volatility <= 30):
+        confidence = "High"
+    elif sales >= 8 and (volatility is None or volatility <= 60):
+        confidence = "Moderate"
+    else:
+        confidence = "Low"
+
+    if sales < 3 or conservative is None:
+        verdict = "Insufficient data"
+    elif roi is not None and roi >= target_roi and confidence != "Low":
+        verdict = "Strong candidate"
+    elif roi is not None and roi >= target_roi:
+        verdict = "Speculative candidate"
+    elif roi is not None and roi >= 0:
+        verdict = "Thin margin"
+    else:
+        verdict = "Over market"
+
+    safeguards=[]
+    if sales < 8: safeguards.append(f"Only {sales} matching sales were found in the last year.")
+    if volatility is not None and volatility > 60: safeguards.append(f"Price volatility is high at {volatility:.1f}%.")
+    if intelligence.get("risk") == "High": safeguards.append("The selected market has high pricing risk.")
+    if median is not None and total_cost > median: safeguards.append("Total landed cost is above the current median.")
+    if not safeguards: safeguards.append("Comparable-sale coverage and pricing stability pass the basic safeguards.")
+
+    return {
+        "card_id": card_id, "market": market, "listing_price": round(listing_price,2),
+        "shipping": round(shipping,2), "tax": round(tax,2), "fees": round(fees,2),
+        "resale_fee_rate": round(resale_fee_rate,2), "outbound_shipping": round(outbound_shipping,2),
+        "target_roi": round(target_roi,1), "total_cost": total_cost, "market_median": median,
+        "conservative_value": conservative, "net_resale": net_resale, "estimated_profit": profit,
+        "roi_percent": roi, "discount_percent": discount, "break_even_resale": break_even_resale,
+        "max_purchase_price": max_purchase_price, "sales_count": sales, "volatility": volatility,
+        "confidence": confidence, "verdict": verdict, "safeguards": safeguards,
+        "market_intelligence": intelligence,
+    }
+
 @app.post("/api/deals/evaluate")
 def evaluate_deal(body:DealRequest,user=Depends(current_user)):
-    card_by_id(body.card_id); snap=snapshot(body.card_id,body.market); median=snap["median"]
-    total=body.listing_price+body.shipping+body.fees
-    profit=round((median-total),2) if median is not None else None
-    roi=round(profit/total*100,1) if profit is not None and total else None
-    data={"card_id":body.card_id,"market":body.market,"listing_price":body.listing_price,"shipping":body.shipping,"fees":body.fees,"market_median":median,"estimated_profit":profit,"roi_percent":roi,"listing_url":body.listing_url}
-    data["id"]=userdb.add_deal(user["id"],data); return data
+    card_by_id(body.card_id)
+    data=deal_evaluation(body.card_id,body.market,body.listing_price,body.shipping,body.tax,
+                         body.fees,body.resale_fee_rate,body.outbound_shipping,body.target_roi)
+    data["listing_url"]=body.listing_url
+    data["id"]=userdb.add_deal(user["id"],data)
+    return data
+
 @app.get("/api/deals")
-def get_deals(user=Depends(current_user)):
+def get_deals(limit:int=Query(100,ge=1,le=250),verdict:str="",minimum_roi:float|None=None,user=Depends(current_user)):
     items=[]
-    for r in userdb.deals(user["id"]):
+    for r in userdb.deals(user["id"],limit,verdict,minimum_roi):
         try:r["card"]=asdict(card_by_id(r["card_id"]))
         except HTTPException:continue
         items.append(r)
-    return {"items":items}
+    summary={
+        "checks":len(items),
+        "candidates":sum(1 for x in items if x.get("verdict") in ("Strong candidate","Speculative candidate")),
+        "average_roi":round(statistics.fmean([x["roi_percent"] for x in items if x.get("roi_percent") is not None]),1) if any(x.get("roi_percent") is not None for x in items) else None,
+        "estimated_profit":round(sum(x.get("estimated_profit") or 0 for x in items),2),
+    }
+    return {"items":items,"summary":summary}
+
+@app.delete("/api/deals/{deal_id}")
+def delete_deal(deal_id:int,user=Depends(current_user)):
+    userdb.delete_deal(user["id"],deal_id)
+    return {"ok":True}
 
 @app.get("/api/dashboard")
 def dashboard(authorization:str|None=Header(default=None)):

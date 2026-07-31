@@ -29,3 +29,33 @@ def test_market_intelligence_is_bounded_and_explainable():
     assert set(result['components']) == {'liquidity','stability','momentum','coverage'}
     assert result['rating'] in {'Strong','Positive','Neutral','Cautious','High risk','Insufficient data'}
     assert result['summary']
+
+def test_deal_evaluation_uses_conservative_value_and_fees(monkeypatch):
+    payload={
+        'metrics':{'median':100.0,'average':98.0,'sales':12,'volatility':20.0},
+        'sales':[{'numeric_price':v} for v in [80,85,90,95,100,105,110,115]],
+        'intelligence':{'risk':'Low','score':70},
+    }
+    monkeypatch.setattr(main,'analysis_payload',lambda *args,**kwargs:payload)
+    result=main.deal_evaluation('test-card','Near Mint',60,5,0,0,10,5,20)
+    assert result['total_cost']==65
+    assert result['conservative_value']==88.75
+    assert result['net_resale']==74.88
+    assert result['estimated_profit']==9.88
+    assert result['roi_percent']==15.2
+    assert result['confidence']=='Moderate'
+    assert result['verdict']=='Thin margin'
+    assert result['break_even_resale']==77.78
+
+
+def test_deal_evaluation_flags_insufficient_data(monkeypatch):
+    payload={
+        'metrics':{'median':50.0,'average':50.0,'sales':2,'volatility':10.0},
+        'sales':[{'numeric_price':48.0},{'numeric_price':52.0}],
+        'intelligence':{'risk':'Low','score':40},
+    }
+    monkeypatch.setattr(main,'analysis_payload',lambda *args,**kwargs:payload)
+    result=main.deal_evaluation('test-card','Near Mint',20)
+    assert result['verdict']=='Insufficient data'
+    assert result['confidence']=='Low'
+    assert result['sales_count']==2
