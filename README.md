@@ -78,3 +78,8 @@ Card analysis now includes a transparent 0–100 research score derived from fou
 The Deal Finder now evaluates user-entered listings with a conservative, fee-aware model. It calculates landed cost, lower-quartile comparable value, estimated resale proceeds after marketplace fees, outbound shipping, projected profit and ROI, discount to median, break-even resale price, and the maximum listing price that meets a chosen ROI target.
 
 Every result includes a confidence rating and visible safeguards based on one-year comparable-sale count, price volatility, and market-intelligence risk. Deal checks can be filtered by verdict or minimum ROI and deleted from the user's history. The feature does not scrape marketplaces and is a research aid rather than financial advice.
+
+
+## Intelligence Engine (Sprint 4)
+
+The selected raw or graded market now receives a deterministic investment-research score, confidence score, recency-aware fair-value estimate, valuation range, visible component scores, and explicit data safeguards. Fair value uses a recency-weighted median plus a capped trend adjustment that shrinks when confidence is low. It is withheld when fewer than three usable matching sales exist. Raw and graded markets remain fully separate because the engine runs only against the market selected in the research toolbar.

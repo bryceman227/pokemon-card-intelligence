@@ -26,7 +26,7 @@ def test_market_intelligence_is_bounded_and_explainable():
     outlook={'change_percent':20.0,'direction':'Rising'}
     result=main.market_intelligence(points,metrics,outlook)
     assert 0 <= result['score'] <= 100
-    assert set(result['components']) == {'liquidity','stability','momentum','coverage'}
+    assert set(result['components']) == {'liquidity','stability','momentum','coverage','confidence'}
     assert result['rating'] in {'Strong','Positive','Neutral','Cautious','High risk','Insufficient data'}
     assert result['summary']
 
@@ -59,3 +59,27 @@ def test_deal_evaluation_flags_insufficient_data(monkeypatch):
     assert result['verdict']=='Insufficient data'
     assert result['confidence']=='Low'
     assert result['sales_count']==2
+
+
+def test_intelligence_fair_value_is_transparent_and_bounded():
+    points=[{'median':90.0},{'median':95.0},{'median':100.0},{'median':105.0}]
+    metrics={'sales':8,'median':100.0,'volatility':15.0}
+    outlook={'change_percent':12.0,'direction':'Rising'}
+    sales=[
+        {'numeric_price':90.0,'date':'2026-01-01'},
+        {'numeric_price':95.0,'date':'2026-02-01'},
+        {'numeric_price':100.0,'date':'2026-03-01'},
+        {'numeric_price':105.0,'date':'2026-04-01'},
+        {'numeric_price':110.0,'date':'2026-05-01'},
+    ]
+    result=main.market_intelligence(points,metrics,outlook,sales)
+    assert result['fair_value'] is not None
+    assert result['valuation_range']['low'] < result['fair_value'] < result['valuation_range']['high']
+    assert 0 <= result['confidence_score'] <= 100
+    assert result['methodology']['minimum_sales_for_fair_value']==3
+
+def test_intelligence_withholds_fair_value_for_thin_data():
+    result=main.market_intelligence([{'median':20.0}],{'sales':2,'median':20.0,'volatility':5.0},{'change_percent':None,'direction':'Insufficient data'},[])
+    assert result['fair_value'] is None
+    assert result['rating']=='Insufficient data'
+    assert result['safeguards']
