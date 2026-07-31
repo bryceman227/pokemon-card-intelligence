@@ -147,6 +147,68 @@ class CatalogDB:
             self.conn.execute("INSERT OR REPLACE INTO metadata(key,value) VALUES('last_updated',?)",
                               (datetime.now().strftime("%Y-%m-%d %H:%M"),))
 
+    def search_advanced(
+        self,
+        query: str = "",
+        set_name: str = "",
+        number: str = "",
+        rarity: str = "",
+        series: str = "",
+        limit: int = 100,
+        offset: int = 0,
+    ) -> tuple[list[Card], int]:
+        """Ranked local-catalog search used by autocomplete and full results.
+
+        The free-text query is matched against card name, set, series, collector
+        number, rarity, set ID, and catalog ID. Every token must match at least
+        one searchable field, which makes mixed searches such as ``151 char 199``
+        useful without requiring a remote API call.
+        """
+        query = " ".join(query.strip().split())
+        tokens = [token for token in query.split(" ") if token]
+        clauses: list[str] = []
+        args: list[object] = []
+        searchable = "lower(name || ' ' || set_name || ' ' || set_series || ' ' || number || ' ' || rarity || ' ' || set_id || ' ' || card_id)"
+        for token in tokens:
+            clauses.append(f"{searchable} LIKE ?")
+            args.append(f"%{token.lower()}%")
+        if set_name.strip():
+            clauses.append("lower(set_name || ' ' || set_series || ' ' || set_id) LIKE ?")
+            args.append(f"%{set_name.strip().lower()}%")
+        if number.strip():
+            raw_number = number.strip().split("/")[0].strip()
+            clauses.append("lower(number)=lower(?)")
+            args.append(raw_number)
+        if rarity.strip():
+            clauses.append("lower(rarity)=lower(?)")
+            args.append(rarity.strip())
+        if series.strip():
+            clauses.append("lower(set_series)=lower(?)")
+            args.append(series.strip())
+        where = " WHERE " + " AND ".join(clauses) if clauses else ""
+        rank_args: list[object] = []
+        if query:
+            order = """CASE
+                WHEN lower(name)=lower(?) THEN 0
+                WHEN lower(name) LIKE lower(?) THEN 1
+                WHEN lower(set_name)=lower(?) THEN 2
+                WHEN lower(card_id)=lower(?) THEN 3
+                ELSE 4 END,"""
+            rank_args = [query, f"{query}%", query, query]
+        else:
+            order = ""
+        total = int(self.conn.execute(f"SELECT COUNT(*) FROM cards{where}", args).fetchone()[0])
+        rows = self.conn.execute(
+            f"SELECT * FROM cards{where} ORDER BY {order} release_date DESC, name, set_name, CAST(number AS INTEGER), number LIMIT ? OFFSET ?",
+            args + rank_args + [limit, offset],
+        ).fetchall()
+        return [Card(**dict(r)) for r in rows], total
+
+    def facets(self) -> dict[str, list[str]]:
+        rarities = [r[0] for r in self.conn.execute("SELECT DISTINCT rarity FROM cards WHERE rarity<>'' ORDER BY rarity").fetchall()]
+        series = [r[0] for r in self.conn.execute("SELECT DISTINCT set_series FROM cards WHERE set_series<>'' ORDER BY set_series").fetchall()]
+        return {"rarities": rarities, "series": series}
+
     def search(self, name: str, set_name: str, number: str, limit: int = 500) -> list[Card]:
         clauses, args = [], []
         if name.strip():

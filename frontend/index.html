@@ -2,7 +2,7 @@
 <title>Pokémon Card Intelligence</title><link rel="stylesheet" href="/assets/styles.css">
 <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.7/dist/chart.umd.min.js"></script></head>
 <body>
-<header class="topbar"><div class="brand"><div class="brandmark">P</div><div><strong>Pokémon Card Intelligence</strong><span>Launch candidate · v1.0 RC1</span></div></div><div class="top-actions"><div id="apiStatus" class="status">Connecting…</div><div id="authArea"></div></div></header>
+<header class="topbar"><div class="brand"><div class="brandmark">P</div><div><strong>Pokémon Card Intelligence</strong><span>Sprint 1 · Search & card pages</span></div></div><div class="top-actions"><div id="apiStatus" class="status">Connecting…</div><div id="authArea"></div></div></header>
 <div class="app-shell">
 <nav class="sidebar">
 <button class="nav active" data-view="research">⌕ <span>Research</span></button>
@@ -15,9 +15,11 @@
 <div class="hero"><div><p class="eyebrow">CARD MARKET RESEARCH</p><h1>Find the exact printing.<br>Understand its market.</h1><p>Search Pokémon cards, preserve public sales history, compare raw and graded markets, and track cards you own or want.</p></div><div id="dashboardStats" class="hero-stats"></div></div>
 <div class="workspace">
 <aside class="search-panel panel"><div class="panel-title"><h2>Card search</h2><button id="refreshCatalog" class="text-button">Refresh catalog</button></div>
-<label class="autocomplete-label">Pokémon or card name
-<div class="autocomplete-wrap"><input id="nameInput" autocomplete="off" placeholder="Start typing: Charizard"><div id="suggestions" class="suggestions hidden"></div></div></label>
+<label class="autocomplete-label">Search the full catalog
+<div class="autocomplete-wrap"><input id="nameInput" autocomplete="off" placeholder="Try: Charizard 151 199"><div id="suggestions" class="suggestions hidden"></div></div></label>
+<p class="search-help">Search by card name, set, series, number, rarity, set ID, or catalog ID.</p>
 <div class="split"><label>Set <span class="optional">optional</span><input id="setInput" placeholder="Base Set"></label><label>Number <span class="optional">optional</span><input id="numberInput" placeholder="4"></label></div>
+<div class="split"><label>Rarity <span class="optional">optional</span><select id="rarityInput"><option value="">All rarities</option></select></label><label>Series <span class="optional">optional</span><select id="seriesInput"><option value="">All series</option></select></label></div>
 <button id="searchButton" class="button primary full">Search printings</button><p id="searchMeta" class="muted"></p><div id="results" class="results"></div>
 <div class="recent-block"><div class="panel-title"><h3>Recently viewed</h3><button id="clearRecent" class="text-button">Clear</button></div><div id="recentSearches" class="recent-searches"><p class="muted">No recent cards yet.</p></div></div></aside>
 <section class="content">

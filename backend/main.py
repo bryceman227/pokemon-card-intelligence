@@ -32,7 +32,7 @@ catalog = CatalogDB(APP_DIR / "catalog.sqlite3")
 history = SalesHistoryDB(APP_DIR / "sales_history.sqlite3")
 client = PublicDataClient()
 
-app = FastAPI(title="Pokémon Card Intelligence API", version="1.0.0-rc1")
+app = FastAPI(title="Pokémon Card Intelligence API", version="1.1.0")
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["*"], allow_credentials=False,
@@ -320,7 +320,7 @@ def me(user=Depends(current_user)): return {"id":user["id"],"email":user["email"
 
 @app.get("/api/health")
 def health():
-    return {"status":"ok","version":"1.0.0-rc1","catalog_cards":catalog.count(),"catalog_updated":catalog.last_updated()}
+    return {"status":"ok","version":"1.1.0","catalog_cards":catalog.count(),"catalog_updated":catalog.last_updated()}
 
 @app.get("/api/cards")
 def search_cards(name:str="",set_name:str=Query("",alias="set"),number:str="",limit:int=Query(100,ge=1,le=500)):
@@ -328,30 +328,37 @@ def search_cards(name:str="",set_name:str=Query("",alias="set"),number:str="",li
     return {"items":[asdict(c)|{"display":c.display} for c in cards],"count":len(cards)}
 
 
+@app.get("/api/search")
+def advanced_search(
+    q: str = "",
+    set_name: str = Query("", alias="set"),
+    number: str = "",
+    rarity: str = "",
+    series: str = "",
+    limit: int = Query(100, ge=1, le=250),
+    offset: int = Query(0, ge=0),
+):
+    cards, total = catalog.search_advanced(q, set_name, number, rarity, series, limit, offset)
+    return {
+        "items": [asdict(c) | {"display": c.display} for c in cards],
+        "count": len(cards),
+        "total": total,
+        "offset": offset,
+        "limit": limit,
+        "facets": catalog.facets(),
+    }
+
+@app.get("/api/search/facets")
+def search_facets():
+    return catalog.facets()
+
 @app.get("/api/suggest")
 def suggest_cards(q: str = "", limit: int = Query(12, ge=1, le=30)):
-    term = q.strip()
+    term = " ".join(q.strip().split())
     if len(term) < 2:
         return {"items": []}
-    # Prefer exact names, then names beginning with the query, then substring matches.
-    like = f"%{term}%"
-    prefix = f"{term}%"
-    rows = catalog.conn.execute(
-        """SELECT * FROM cards
-           WHERE name LIKE ? OR set_name LIKE ?
-           ORDER BY
-             CASE WHEN lower(name)=lower(?) THEN 0
-                  WHEN name LIKE ? THEN 1
-                  WHEN set_name LIKE ? THEN 2 ELSE 3 END,
-             name, release_date DESC, set_name, number
-           LIMIT ?""",
-        (like, like, term, prefix, prefix, limit),
-    ).fetchall()
-    items=[]
-    for row in rows:
-        c=Card(**dict(row))
-        items.append(asdict(c)|{"display":c.display})
-    return {"items":items}
+    cards, total = catalog.search_advanced(query=term, limit=limit)
+    return {"items": [asdict(c) | {"display": c.display} for c in cards], "total": total}
 
 def fetch_official_card_details(card_id: str) -> dict:
     cached = userdb.cached_details(card_id)

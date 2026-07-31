@@ -60,3 +60,10 @@ This release is suitable for local use, demos, and a controlled single-instance 
 - Obtain legal review of the privacy policy, terms, branding, and data-source usage.
 
 The deal evaluator does not scrape active marketplace listings. It evaluates a listing entered by the user against locally preserved market data.
+
+
+## Sprint 1: ranked catalog search and card permalinks
+
+This release adds a ranked `/api/search` endpoint, searchable mixed-token queries, rarity and series filters, reusable search facets, faster autocomplete powered by the same search engine, and browser-addressable card pages at `/card/<card-id>`.
+
+Examples: `Charizard 151`, `sv3 223`, `Rare Holo`, or `Base Set 4`.
