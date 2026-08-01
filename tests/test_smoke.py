@@ -83,3 +83,32 @@ def test_intelligence_withholds_fair_value_for_thin_data():
     assert result['fair_value'] is None
     assert result['rating']=='Insufficient data'
     assert result['safeguards']
+
+
+def test_opportunity_score_is_bounded():
+    result = {
+        "roi_percent": 45.0,
+        "discount_percent": 25.0,
+        "confidence": "High",
+        "sales_count": 30,
+        "market_intelligence": {"score": 82},
+    }
+    assert 0 <= main.opportunity_score(result) <= 100
+
+
+def test_scanner_row_model_limits_batch_size():
+    from pydantic import ValidationError
+    rows = [
+        {
+            "card_id": "base1-4",
+            "market": "Near Mint",
+            "listing_price": 10,
+        }
+        for _ in range(101)
+    ]
+    try:
+        main.DealScanRequest(listings=rows)
+    except ValidationError:
+        pass
+    else:
+        raise AssertionError("Expected validation error for more than 100 listings")

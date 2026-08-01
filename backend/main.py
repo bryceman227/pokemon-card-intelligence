@@ -26,13 +26,17 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
 from core import APP_DIR, Card, CatalogDB, PublicDataClient, Sale, SalesHistoryDB
+from services.market_intelligence import build_market_intelligence
+
+# Backward-compatible public name used by existing tests and callers.
+market_intelligence = build_market_intelligence
 
 APP_DIR.mkdir(parents=True, exist_ok=True)
 catalog = CatalogDB(APP_DIR / "catalog.sqlite3")
 history = SalesHistoryDB(APP_DIR / "sales_history.sqlite3")
 client = PublicDataClient()
 
-app = FastAPI(title="Pokémon Card Intelligence API", version="1.4.0")
+app = FastAPI(title="Pokémon Card Intelligence API", version="1.5.0")
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["*"], allow_credentials=False,
@@ -245,6 +249,27 @@ class DealRequest(BaseModel):
     target_roi: float = Field(default=20, ge=-100, le=1000)
     listing_url: str = Field(default="", max_length=1000)
 
+
+class ScannerListing(BaseModel):
+    card_id: str
+    market: str = "All Raw"
+    listing_price: float = Field(ge=0)
+    shipping: float = Field(default=0, ge=0)
+    tax: float = Field(default=0, ge=0)
+    fees: float = Field(default=0, ge=0)
+    resale_fee_rate: float = Field(default=13.25, ge=0, le=50)
+    outbound_shipping: float = Field(default=5.0, ge=0)
+    listing_url: str = Field(default="", max_length=1000)
+    title: str = Field(default="", max_length=300)
+
+class DealScanRequest(BaseModel):
+    listings: list[ScannerListing] = Field(min_length=1, max_length=100)
+    maximum_budget: float | None = Field(default=None, ge=0)
+    minimum_roi: float = Field(default=20, ge=-100, le=1000)
+    minimum_sales: int = Field(default=3, ge=0, le=100000)
+    minimum_confidence: Literal["Low", "Moderate", "High"] = "Low"
+    save_candidates: bool = False
+
 class HoldingRequest(BaseModel):
     card_id: str
     market: str = Field(default="Near Mint", max_length=80)
@@ -329,158 +354,6 @@ def trend_explanation(points: list[dict], sales_count: int, market: str) -> dict
 
 
 
-def _clamp(value: float, low: float = 0, high: float = 100) -> float:
-    return max(low, min(high, value))
-
-
-def _weighted_median(values: list[tuple[float, float]]) -> float | None:
-    """Return a weighted median for (value, weight) pairs."""
-    usable = sorted((float(v), max(0.0, float(w))) for v, w in values if math.isfinite(float(v)))
-    total = sum(w for _, w in usable)
-    if not usable or total <= 0:
-        return None
-    halfway = total / 2
-    running = 0.0
-    for value, weight in usable:
-        running += weight
-        if running >= halfway:
-            return value
-    return usable[-1][0]
-
-
-def market_intelligence(points: list[dict], metrics: dict, outlook: dict, sales: list[dict] | None = None) -> dict:
-    """Build a deterministic card-market research assessment.
-
-    Every score and valuation input is returned to the client. The model is not a
-    forecast: it summarizes liquidity, price dispersion, trend, recency, and data
-    coverage from the selected market and timeframe only.
-    """
-    sales = sales or []
-    count = int(metrics.get("sales") or 0)
-    volatility = metrics.get("volatility")
-    change = outlook.get("change_percent")
-    populated = [p for p in points if p.get("median") is not None]
-
-    liquidity_score = round(_clamp((math.log1p(count) / math.log1p(60)) * 100)) if count else 0
-    stability_score = 0 if volatility is None else round(_clamp(100 - float(volatility) * 1.8))
-    momentum_score = 0 if change is None else round(_clamp(50 + float(change) * 1.6))
-
-    coverage_count = min(count / 30, 1)
-    coverage_periods = min(len(populated) / 8, 1)
-    coverage_score = round((coverage_count * 0.7 + coverage_periods * 0.3) * 100)
-
-    dated_prices: list[tuple[float, float]] = []
-    now = datetime.now()
-    for item in sales:
-        price = item.get("numeric_price")
-        dt = parse_date(str(item.get("date") or ""))
-        if price is None or dt is None:
-            continue
-        age_days = max(0, (now - dt).days)
-        weight = max(0.2, math.exp(-age_days / 180))
-        dated_prices.append((float(price), weight))
-
-    recency_score = 0
-    if dated_prices:
-        recent_weight = sum(w for _, w in dated_prices)
-        recency_score = round(_clamp(recent_weight / max(1, count) * 100))
-
-    confidence_score = round(
-        liquidity_score * 0.35 + coverage_score * 0.35 + stability_score * 0.20 + recency_score * 0.10
-    )
-    if count < 3:
-        confidence_score = min(confidence_score, 24)
-
-    score = round(
-        liquidity_score * 0.25
-        + stability_score * 0.20
-        + momentum_score * 0.25
-        + coverage_score * 0.15
-        + confidence_score * 0.15
-    )
-    score = round(_clamp(score))
-
-    baseline = _weighted_median(dated_prices)
-    if baseline is None:
-        baseline = metrics.get("median")
-    fair_value = None
-    valuation_range = {"low": None, "high": None}
-    if baseline is not None and count >= 3:
-        trend_adjustment = _clamp((float(change or 0) / 100) * 0.35, -0.12, 0.12)
-        confidence_shrink = confidence_score / 100
-        fair_value = round(float(baseline) * (1 + trend_adjustment * confidence_shrink), 2)
-        uncertainty = _clamp((float(volatility or 25) / 100) * (1.15 - confidence_shrink * 0.45), 0.08, 0.35)
-        valuation_range = {
-            "low": round(fair_value * (1 - uncertainty), 2),
-            "high": round(fair_value * (1 + uncertainty), 2),
-        }
-
-    if count < 3:
-        rating = "Insufficient data"
-    elif score >= 80:
-        rating = "Strong"
-    elif score >= 65:
-        rating = "Positive"
-    elif score >= 45:
-        rating = "Neutral"
-    elif score >= 30:
-        rating = "Cautious"
-    else:
-        rating = "High risk"
-
-    liquidity = "High" if count >= 30 else "Moderate" if count >= 10 else "Low"
-    risk = "Low" if stability_score >= 75 else "Moderate" if stability_score >= 45 else "High"
-    confidence = "High" if confidence_score >= 75 else "Moderate" if confidence_score >= 45 else "Low"
-    trend = outlook.get("direction") or "Insufficient data"
-
-    safeguards = []
-    if count < 10:
-        safeguards.append("Fewer than 10 matching sales; one transaction can materially change the result.")
-    if len(populated) < 4:
-        safeguards.append("Limited period coverage; the observed trend may not represent a durable move.")
-    if volatility is not None and float(volatility) >= 35:
-        safeguards.append("High price dispersion; verify condition, grading company, and listing completeness.")
-    if fair_value is None:
-        safeguards.append("Fair value is withheld until at least three usable sales are available.")
-
-    if count < 3:
-        summary = "There are not enough matching sales to produce a dependable assessment or fair-value estimate."
-    else:
-        value_text = f" Estimated fair value is ${fair_value:,.2f}." if fair_value is not None else ""
-        summary = (
-            f"This selected market is rated {rating.lower()} with {liquidity.lower()} liquidity, "
-            f"{risk.lower()} pricing risk, and {confidence.lower()} data confidence. "
-            f"The observed trend is {trend.lower()} across {count} matching sales and {len(populated)} populated periods."
-            + value_text
-        )
-
-    return {
-        "score": score,
-        "investment_score": score,
-        "rating": rating,
-        "trend": trend,
-        "liquidity": liquidity,
-        "risk": risk,
-        "confidence": confidence,
-        "confidence_score": confidence_score,
-        "fair_value": fair_value,
-        "valuation_range": valuation_range,
-        "summary": summary,
-        "safeguards": safeguards,
-        "components": {
-            "liquidity": liquidity_score,
-            "stability": stability_score,
-            "momentum": momentum_score,
-            "coverage": coverage_score,
-            "confidence": confidence_score,
-        },
-        "methodology": {
-            "score_weights": {"liquidity": 25, "stability": 20, "momentum": 25, "coverage": 15, "confidence": 15},
-            "fair_value_basis": "Recency-weighted median with a confidence-scaled, capped trend adjustment.",
-            "minimum_sales_for_fair_value": 3,
-        },
-        "disclaimer": "Research indicator only—not financial advice. Results depend on exact printing, condition, grade, fees, and the coverage of locally stored public sales.",
-    }
 
 def analysis_payload(card_id: str, market: str, timeframe: str) -> dict:
     sales=[s for s in history.get(card_id,days_for_timeframe(timeframe)) if sale_matches_market(s,market)]
@@ -523,7 +396,7 @@ def me(user=Depends(current_user)): return {"id":user["id"],"email":user["email"
 
 @app.get("/api/health")
 def health():
-    return {"status":"ok","version":"1.3.0","catalog_cards":catalog.count(),"catalog_updated":catalog.last_updated()}
+    return {"status":"ok","version":"1.5.0","catalog_cards":catalog.count(),"catalog_updated":catalog.last_updated()}
 
 @app.get("/api/cards")
 def search_cards(name:str="",set_name:str=Query("",alias="set"),number:str="",limit:int=Query(100,ge=1,le=500)):
@@ -785,6 +658,129 @@ def deal_evaluation(card_id: str, market: str, listing_price: float, shipping: f
         "market_intelligence": intelligence,
     }
 
+
+CONFIDENCE_ORDER = {"Low": 0, "Moderate": 1, "High": 2}
+
+def opportunity_score(result: dict) -> int:
+    """Rank candidates without allowing one extreme metric to dominate."""
+    roi = result.get("roi_percent")
+    discount = result.get("discount_percent")
+    confidence = CONFIDENCE_ORDER.get(result.get("confidence", "Low"), 0)
+    sales = int(result.get("sales_count") or 0)
+    intelligence = (result.get("market_intelligence") or {}).get("score") or 0
+
+    roi_component = _clamped_score((float(roi) if roi is not None else -50) + 20, 0, 100)
+    discount_component = _clamped_score((float(discount) if discount is not None else -25) + 25, 0, 100)
+    confidence_component = [25, 65, 100][confidence]
+    coverage_component = _clamped_score(math.log1p(sales) / math.log1p(40) * 100 if sales else 0, 0, 100)
+
+    return round(
+        roi_component * 0.35
+        + discount_component * 0.20
+        + confidence_component * 0.15
+        + coverage_component * 0.15
+        + float(intelligence) * 0.15
+    )
+
+def _clamped_score(value: float, low: float, high: float) -> float:
+    return max(low, min(high, value))
+
+@app.post("/api/deals/scan")
+def scan_deals(body: DealScanRequest, user=Depends(current_user)):
+    ranked = []
+    rejected = []
+
+    for index, listing in enumerate(body.listings, start=1):
+        try:
+            card = card_by_id(listing.card_id)
+            result = deal_evaluation(
+                listing.card_id,
+                listing.market,
+                listing.listing_price,
+                listing.shipping,
+                listing.tax,
+                listing.fees,
+                listing.resale_fee_rate,
+                listing.outbound_shipping,
+                body.minimum_roi,
+            )
+            result["listing_url"] = listing.listing_url
+            result["title"] = listing.title
+            result["card"] = asdict(card)
+            result["source_index"] = index
+            result["opportunity_score"] = opportunity_score(result)
+
+            total_cost = result["total_cost"]
+            reasons = []
+            if body.maximum_budget is not None and total_cost > body.maximum_budget:
+                reasons.append(f"Landed cost exceeds the ${body.maximum_budget:,.2f} budget.")
+            if result.get("roi_percent") is None or result["roi_percent"] < body.minimum_roi:
+                reasons.append(f"Projected ROI is below {body.minimum_roi:.1f}%.")
+            if int(result.get("sales_count") or 0) < body.minimum_sales:
+                reasons.append(f"Only {result.get('sales_count') or 0} comparable sales; minimum is {body.minimum_sales}.")
+            if CONFIDENCE_ORDER.get(result.get("confidence", "Low"), 0) < CONFIDENCE_ORDER[body.minimum_confidence]:
+                reasons.append(f"Confidence is below {body.minimum_confidence}.")
+
+            if reasons:
+                result["rejection_reasons"] = reasons
+                rejected.append(result)
+                continue
+
+            if body.save_candidates:
+                result["id"] = userdb.add_deal(user["id"], result)
+            ranked.append(result)
+        except HTTPException as exc:
+            rejected.append({
+                "source_index": index,
+                "card_id": listing.card_id,
+                "title": listing.title,
+                "error": exc.detail,
+                "rejection_reasons": [str(exc.detail)],
+            })
+        except Exception as exc:
+            rejected.append({
+                "source_index": index,
+                "card_id": listing.card_id,
+                "title": listing.title,
+                "error": str(exc),
+                "rejection_reasons": ["Unable to evaluate this row."],
+            })
+
+    ranked.sort(
+        key=lambda item: (
+            item.get("opportunity_score") or 0,
+            item.get("roi_percent") if item.get("roi_percent") is not None else -10000,
+            item.get("estimated_profit") if item.get("estimated_profit") is not None else -10000,
+        ),
+        reverse=True,
+    )
+    for position, item in enumerate(ranked, start=1):
+        item["rank"] = position
+
+    return {
+        "items": ranked,
+        "rejected": rejected,
+        "summary": {
+            "submitted": len(body.listings),
+            "qualified": len(ranked),
+            "rejected": len(rejected),
+            "total_landed_cost": round(sum(item.get("total_cost") or 0 for item in ranked), 2),
+            "projected_profit": round(sum(item.get("estimated_profit") or 0 for item in ranked), 2),
+            "average_roi": round(
+                statistics.fmean(item["roi_percent"] for item in ranked if item.get("roi_percent") is not None),
+                1,
+            ) if any(item.get("roi_percent") is not None for item in ranked) else None,
+        },
+        "criteria": {
+            "maximum_budget": body.maximum_budget,
+            "minimum_roi": body.minimum_roi,
+            "minimum_sales": body.minimum_sales,
+            "minimum_confidence": body.minimum_confidence,
+            "save_candidates": body.save_candidates,
+        },
+    }
+
+
 @app.post("/api/deals/evaluate")
 def evaluate_deal(body:DealRequest,user=Depends(current_user)):
     card_by_id(body.card_id)
@@ -832,3 +828,5 @@ def index(): return FileResponse(FRONTEND/"index.html")
 def spa(path:str):
     candidate=FRONTEND/path
     return FileResponse(candidate if candidate.exists() and candidate.is_file() else FRONTEND/"index.html")
+
+
