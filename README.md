@@ -83,3 +83,12 @@ Every result includes a confidence rating and visible safeguards based on one-ye
 ## Intelligence Engine (Sprint 4)
 
 The selected raw or graded market now receives a deterministic investment-research score, confidence score, recency-aware fair-value estimate, valuation range, visible component scores, and explicit data safeguards. Fair value uses a recency-weighted median plus a capped trend adjustment that shrinks when confidence is low. It is withheld when fewer than three usable matching sales exist. Raw and graded markets remain fully separate because the engine runs only against the market selected in the research toolbar.
+
+
+## Deal Scanner (Sprint 5)
+
+The Deal Scanner accepts up to 100 user-supplied listing candidates in a pipe-delimited format and evaluates them in one request. It ranks qualified listings with a transparent opportunity score based on projected ROI, discount to median, confidence, comparable-sale coverage, and the selected market's Intelligence Engine score.
+
+Users can enforce a maximum landed cost, minimum ROI, minimum comparable-sales count, and minimum confidence. Rejected listings include explicit reasons. Qualifying candidates can optionally be saved to the existing deal-history table.
+
+The scanner does not crawl or bypass marketplace restrictions. Listing data must be entered or exported by the user or supplied through a permitted integration.
