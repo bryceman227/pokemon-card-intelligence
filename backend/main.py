@@ -27,6 +27,8 @@ from pydantic import BaseModel, Field
 
 from core import APP_DIR, Card, CatalogDB, PublicDataClient, Sale, SalesHistoryDB
 from services.market_intelligence import build_market_intelligence
+from services.sale_quality import classify_sales
+from services.listing_classifier import classify_listing, cohort_key
 
 # Backward-compatible public name used by existing tests and callers.
 market_intelligence = build_market_intelligence
@@ -36,7 +38,7 @@ catalog = CatalogDB(APP_DIR / "catalog.sqlite3")
 history = SalesHistoryDB(APP_DIR / "sales_history.sqlite3")
 client = PublicDataClient()
 
-app = FastAPI(title="Pokémon Card Intelligence API", version="1.5.0")
+app = FastAPI(title="Pokémon Card Intelligence API", version="1.6.2")
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["*"], allow_credentials=False,
@@ -306,14 +308,17 @@ def days_for_timeframe(tf: str) -> int:
 
 
 def market_key(s: Sale) -> str:
-    return f"{s.grade_company.upper()} {s.grade_value.strip() or 'Unknown'}" if s.grade_company else (s.condition or "Other / Unknown")
+    return cohort_key(s)
 
 
 def sale_matches_market(s: Sale, market: str) -> bool:
+    classification = classify_listing(s)
     if market in ("all", "All Markets"): return True
-    if market == "All Raw": return not s.grade_company
-    if market == "All Graded": return bool(s.grade_company)
-    return market_key(s).lower() == market.lower()
+    if market == "All Raw": return classification.market_type == "raw"
+    if market == "All Graded": return classification.market_type == "graded"
+    if market.upper() in ("PSA", "CGC", "BGS", "TAG", "SGC"):
+        return classification.grade_company == market.upper()
+    return classification.cohort.lower() == market.lower()
 
 
 def bucket_start(dt: datetime, tf: str) -> datetime:
@@ -360,18 +365,21 @@ def analysis_payload(card_id: str, market: str, timeframe: str) -> dict:
     valid=[(s,parse_date(s.date),parse_price(s.price)) for s in sales]
     valid=[x for x in valid if x[1] is not None and x[2] is not None and math.isfinite(x[2])]
     valid.sort(key=lambda x:x[1])
+    accepted, excluded = classify_sales(valid, is_raw_market=market not in ("All Graded",) and not market.upper().startswith(("PSA ", "BGS ", "BECKETT ", "CGC ", "TAG ", "SGC ")) )
     groups: dict[datetime,list[float]]=defaultdict(list)
-    for _,dt,price in valid: groups[bucket_start(dt,timeframe)].append(price)
+    for _,dt,price in accepted: groups[bucket_start(dt,timeframe)].append(price)
     points=[]
     for bucket in sorted(groups): points.append({"date":bucket.strftime("%Y-%m-%d"),"label":label_for_bucket(bucket,timeframe),**summarize(groups[bucket])})
-    metrics=summarize([x[2] for x in valid])
+    metrics=summarize([x[2] for x in accepted])
     breakdown: dict[str,list[float]]=defaultdict(list)
-    for sale,_,price in valid: breakdown[market_key(sale)].append(price)
-    outlook=trend_explanation(points,len(valid),market)
+    for sale,_,price in accepted: breakdown[market_key(sale)].append(price)
+    outlook=trend_explanation(points,len(accepted),market)
     return {"market":market,"timeframe":timeframe,"metrics":metrics,"outlook":outlook,
-            "intelligence":market_intelligence(points,metrics,outlook,[asdict(s)|{"numeric_price":p} for s,_,p in valid]),
+            "intelligence":market_intelligence(points,metrics,outlook,[asdict(s)|{"numeric_price":p} for s,_,p in accepted]),
             "points":points,"breakdown":[{"market":k,**summarize(v)} for k,v in sorted(breakdown.items())],
-            "sales":[asdict(s)|{"numeric_price":p} for s,_,p in sorted(valid,key=lambda x:x[1],reverse=True)],
+            "sales":[asdict(s)|{"numeric_price":p,"classification":classify_listing(s).to_dict()} for s,_,p in sorted(accepted,key=lambda x:x[1],reverse=True)],
+            "excluded_sales":[asdict(x["sale"])|{"numeric_price":x["price"],"quality_category":x["category"],"quality_reasons":x["reasons"],"classification":x.get("classification") or classify_listing(x["sale"]).to_dict()} for x in sorted(excluded,key=lambda x:x["date"],reverse=True)],
+            "data_quality":{"accepted":len(accepted),"excluded":len(excluded),"parsed":len(valid)},
             "stored_total":history.count(card_id)}
 
 
@@ -396,7 +404,7 @@ def me(user=Depends(current_user)): return {"id":user["id"],"email":user["email"
 
 @app.get("/api/health")
 def health():
-    return {"status":"ok","version":"1.5.0","catalog_cards":catalog.count(),"catalog_updated":catalog.last_updated()}
+    return {"status":"ok","version":"1.7.0","catalog_cards":catalog.count(),"catalog_updated":catalog.last_updated()}
 
 @app.get("/api/cards")
 def search_cards(name:str="",set_name:str=Query("",alias="set"),number:str="",limit:int=Query(100,ge=1,le=500)):
@@ -535,15 +543,37 @@ async def collect_sales(card_id:str):
 @app.get("/api/cards/{card_id}/markets")
 def markets(card_id:str):
     card_by_id(card_id); sales=history.get(card_id,36500); counts:dict[str,int]=defaultdict(int)
-    for s in sales: counts[market_key(s)]+=1
-    graded_prefix=("PSA ","BGS ","BECKETT ","CGC ","TAG ")
-    raw=["All Raw"]+sorted(k for k in counts if not k.startswith(graded_prefix))
-    graded=["All Graded"]+sorted(k for k in counts if k.startswith(graded_prefix))
-    return {"raw":raw,"graded":graded,"counts":counts,"total":len(sales)}
+    confidence:dict[str,list[int]]=defaultdict(list)
+    for s in sales:
+        classification=classify_listing(s)
+        counts[classification.cohort]+=1
+        confidence[classification.cohort].append(classification.confidence)
+    raw=["All Raw"]+sorted(k for k in counts if not k.upper().startswith(("PSA ","BGS ","CGC ","TAG ","SGC ")))
+    companies=sorted({k.split()[0] for k in counts if k.upper().startswith(("PSA ","BGS ","CGC ","TAG ","SGC "))})
+    graded=["All Graded"]+companies+sorted(k for k in counts if k.upper().startswith(("PSA ","BGS ","CGC ","TAG ","SGC ")))
+    return {"raw":raw,"graded":graded,"counts":counts,"total":len(sales),
+            "classification_confidence":{k:round(sum(v)/len(v)) for k,v in confidence.items() if v}}
 
 @app.get("/api/cards/{card_id}/analysis")
 def analysis(card_id:str,market:str="All Raw",timeframe:Literal["1w","1m","3m","6m","1y","2y","5y","all"]="1y"):
     card_by_id(card_id); return analysis_payload(card_id,market,timeframe)
+
+@app.get("/api/cards/{card_id}/comparison")
+def comparison(card_id:str, markets:str=Query(""), timeframe:Literal["1w","1m","3m","6m","1y","2y","5y","all"]="1y", mode:Literal["price","performance"]="price"):
+    card_by_id(card_id)
+    selected=[x.strip() for x in markets.split("|") if x.strip()][:5]
+    series=[]
+    for market in selected:
+        payload=analysis_payload(card_id,market,timeframe)
+        points=[dict(point) for point in payload["points"]]
+        if mode=="performance":
+            baseline=next((float(p["median"]) for p in points if p.get("median") not in (None,0)),None)
+            for point in points:
+                point["value"]=round(float(point["median"])/baseline*100,2) if baseline and point.get("median") is not None else None
+        else:
+            for point in points: point["value"]=point.get("median")
+        series.append({"market":market,"points":points,"data_quality":payload["data_quality"],"metrics":payload["metrics"]})
+    return {"mode":mode,"timeframe":timeframe,"series":series}
 
 @app.get("/api/watchlist")
 def get_watchlist(user=Depends(current_user)):

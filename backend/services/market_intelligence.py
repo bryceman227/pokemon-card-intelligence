@@ -217,7 +217,71 @@ def build_market_intelligence(
             f"confidence.{change_text}{value_text}"
         )
 
+    collector_appeal_score = round(_clamp(
+        liquidity_score * 0.40
+        + momentum_score * 0.25
+        + coverage_score * 0.20
+        + confidence_score * 0.15
+    ))
+    investment_potential_score = score
+
+    if count < 3:
+        decision = "Insufficient data"
+        decision_tone = "neutral"
+    elif confidence_score < 35:
+        decision = "Research carefully"
+        decision_tone = "caution"
+    elif score >= 78 and risk != "High":
+        decision = "Strong market"
+        decision_tone = "positive"
+    elif score >= 58:
+        decision = "Watch closely"
+        decision_tone = "watch"
+    else:
+        decision = "Proceed cautiously"
+        decision_tone = "caution"
+
+    why: list[str] = []
+    if count < 3:
+        why.append("Too few matching sales are available for a dependable decision.")
+    else:
+        why.append(f"The score uses {count} matching sale{'s' if count != 1 else ''} from the selected market.")
+        if change is not None:
+            if float(change) > 8:
+                why.append(f"Median price momentum is positive at {float(change):+.1f}% for the selected timeframe.")
+            elif float(change) < -8:
+                why.append(f"Median price momentum is negative at {float(change):+.1f}% for the selected timeframe.")
+            else:
+                why.append(f"Median pricing is relatively stable at {float(change):+.1f}% for the selected timeframe.")
+        if liquidity_score >= 70:
+            why.append("Sales coverage indicates strong liquidity for this specific market.")
+        elif liquidity_score < 40:
+            why.append("Liquidity is limited, so selling quickly may require a discount.")
+        if stability_score >= 70:
+            why.append("Observed prices are comparatively consistent, reducing outlier risk.")
+        elif stability_score < 40:
+            why.append("Wide price dispersion increases condition and listing-quality risk.")
+        if confidence_score >= 70:
+            why.append("Recent sales, coverage, and stability support a higher-confidence assessment.")
+        elif confidence_score < 45:
+            why.append("Data confidence is limited; verify recent comparable sales before acting.")
+        if fair_value is not None:
+            why.append(f"The recency-weighted research estimate is ${fair_value:,.2f}.")
+
+    market_dna = {
+        "liquidity": liquidity_score,
+        "momentum": momentum_score,
+        "stability": stability_score,
+        "confidence": confidence_score,
+        "collector_appeal": collector_appeal_score,
+        "investment_potential": investment_potential_score,
+    }
+
     return {
+        "decision": decision,
+        "decision_tone": decision_tone,
+        "why": why,
+        "market_dna": market_dna,
         "score": score,
         "rating": rating,
         "trend": trend,

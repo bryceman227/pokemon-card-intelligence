@@ -783,7 +783,7 @@ class PublicDataClient:
         t = " " + re.sub(r"[^a-z0-9.+/-]+", " ", text.lower()) + " "
         rules = [
             ("Damaged", [r"\bdamaged\b", r"\bdmg\b"]),
-            ("Heavily Played", [r"\bheavily played\b", r"\bheavy played\b", r"\bheavy play\b", r"(?:^|[ /,;\[(])hp(?:$|[ /,;\])])"]),
+            ("Heavily Played", [r"\bheavily played\b", r"\bheavy played\b", r"\bheavy play\b", r"\bcondition\s*[:\-]?\s*hp\b", r"\braw\s+hp\b"]),
             ("Moderately Played", [r"\bmoderately played\b", r"\bmoderate played\b", r"\bmoderate play\b", r"(?:^|[ /,;\[(])mp(?:$|[ /,;\])])"]),
             ("Lightly Played", [r"\blightly played\b", r"\blight played\b", r"\blight play\b", r"(?:^|[ /,;\[(])lp(?:$|[ /,;\])])"]),
             ("Near Mint", [r"\bnear mint\b", r"\bnm[- /]?mt\b", r"(?:^|[ /,;\[(])nm(?:$|[ /,;\])])"]),

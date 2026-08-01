@@ -112,3 +112,115 @@ def test_scanner_row_model_limits_batch_size():
         pass
     else:
         raise AssertionError("Expected validation error for more than 100 listings")
+
+
+def test_intelligence_dashboard_contract():
+    result=main.market_intelligence(
+        [{'median':90.0},{'median':100.0},{'median':110.0},{'median':120.0}],
+        {'sales':25,'median':110.0,'volatility':12.0},
+        {'change_percent':18.0,'direction':'Rising'},
+        [
+            {'numeric_price':100.0,'date':'2026-04-01'},
+            {'numeric_price':105.0,'date':'2026-05-01'},
+            {'numeric_price':110.0,'date':'2026-06-01'},
+            {'numeric_price':120.0,'date':'2026-07-01'},
+        ],
+    )
+    assert result['decision'] in {'Strong market','Watch closely','Proceed cautiously','Research carefully','Insufficient data'}
+    assert result['decision_tone'] in {'positive','watch','caution','neutral'}
+    assert set(result['market_dna']) == {'liquidity','momentum','stability','confidence','collector_appeal','investment_potential'}
+    assert all(0 <= value <= 100 for value in result['market_dna'].values())
+    assert result['why']
+
+def test_intelligence_dashboard_handles_thin_data():
+    result=main.market_intelligence(
+        [{'median':20.0}],
+        {'sales':1,'median':20.0,'volatility':5.0},
+        {'change_percent':None,'direction':'Insufficient data'},
+        [],
+    )
+    assert result['decision']=='Insufficient data'
+    assert result['decision_tone']=='neutral'
+    assert result['why']
+
+
+def test_dashboard_decision_matches_healthy_data():
+    result=main.market_intelligence(
+        [{'median':100.0},{'median':103.0},{'median':106.0},{'median':109.0}],
+        {'sales':40,'median':105.0,'volatility':12.0},
+        {'change_percent':9.0,'direction':'Rising'},
+        [{'numeric_price':100+i,'date':f'2026-07-{(i%28)+1:02d}'} for i in range(12)],
+    )
+    assert result['decision'] != 'Insufficient data'
+    assert result['confidence_score'] >= 35
+    assert len(result['market_dna']) == 6
+
+def test_dashboard_frontend_has_chart_fallback_and_explanations():
+    root=Path(__file__).resolve().parents[1]
+    html=(root/'frontend'/'index.html').read_text(encoding='utf-8')
+    js=(root/'frontend'/'app.js').read_text(encoding='utf-8')
+    assert 'trendFallback' in html and 'chartEmpty' in html
+    assert 'renderSvgTrend' in js and 'fallbackWhy' in js
+
+
+def test_sale_quality_filters_extreme_raw_outlier():
+    from services.sale_quality import classify_sales
+    from types import SimpleNamespace
+    from datetime import datetime
+    rows=[]
+    for price in [48,49,50,51,52,53,2000]:
+        rows.append((SimpleNamespace(title="Single raw card", condition="Near Mint", grade_company="", grade_value=""), datetime(2026,7,1), float(price)))
+    accepted,excluded=classify_sales(rows,is_raw_market=True)
+    assert [x[2] for x in accepted] == [48.0,49.0,50.0,51.0,52.0,53.0]
+    assert len(excluded)==1
+    assert excluded[0]["price"]==2000.0
+    assert "peer median" in excluded[0]["reasons"][0]
+
+def test_sale_quality_flags_jumbo_and_graded_titles_in_raw_market():
+    from services.sale_quality import listing_quality_reasons
+    assert listing_quality_reasons("Charizard PSA 10 graded card",True)
+    assert listing_quality_reasons("Pokemon Charizard Jumbo Oversized Card",True)
+
+def test_frontend_exposes_excluded_sales_review():
+    root=Path(__file__).resolve().parents[1]
+    html=(root/'frontend'/'index.html').read_text(encoding='utf-8')
+    js=(root/'frontend'/'app.js').read_text(encoding='utf-8')
+    assert 'excludedSalesPanel' in html and 'excludedSalesBody' in html
+    assert 'data_quality' in js and 'quality_reasons' in js
+
+
+def test_hp_stat_is_not_heavily_played():
+    from core import PublicDataClient
+    condition, company, grade = PublicDataClient._condition("Charizard ex 330 HP 223/197")
+    assert condition == "Unstated / Other"
+    assert not company and not grade
+
+
+def test_explicit_hp_condition_is_detected():
+    from core import PublicDataClient
+    condition, company, grade = PublicDataClient._condition("Charizard ex condition: HP")
+    assert condition == "Heavily Played"
+
+
+def test_psa_10_has_its_own_cohort():
+    from core import Sale
+    from services.listing_classifier import classify_listing
+    sale=Sale("2026-01-01","Charizard PSA 10","$600","Graded","eBay","", "High","PSA","10")
+    result=classify_listing(sale)
+    assert result.cohort == "PSA 10"
+    assert result.market_type == "graded"
+
+
+def test_outliers_are_filtered_inside_cohort_only():
+    from datetime import datetime
+    from core import Sale
+    from services.sale_quality import classify_sales
+    rows=[]
+    for price in (48,49,50,51,52,2000):
+        rows.append((Sale("2026-01-01","Charizard raw near mint",f"${price}","Near Mint","eBay","","High"),datetime(2026,1,1),float(price)))
+    for price in (550,575,600,625,650):
+        rows.append((Sale("2026-01-01","Charizard PSA 10",f"${price}","Graded","eBay","","High","PSA","10"),datetime(2026,1,1),float(price)))
+    accepted,excluded=classify_sales(rows)
+    assert any(price==650 for _,_,price in accepted)
+    assert any(item["price"]==2000 for item in excluded)
+    assert not any(item["price"] in (550,575,600,625,650) for item in excluded)
