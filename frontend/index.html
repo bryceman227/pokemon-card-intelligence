@@ -1,5 +1,5 @@
 <!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>Pokémon Card Intelligence</title><link rel="stylesheet" href="/assets/styles.css">
+<title>Pokémon Card Intelligence</title><link rel="stylesheet" href="/assets/styles.css"><link rel="stylesheet" href="/assets/css/dashboard.css">
 <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.7/dist/chart.umd.min.js"></script></head>
 <body>
 <header class="topbar"><div class="brand"><div class="brandmark">P</div><div><strong>Pokémon Card Intelligence</strong><span>Sprint 5 · Deal Scanner</span></div></div><div class="top-actions"><div id="apiStatus" class="status">Connecting…</div><div id="authArea"></div></div></header>
@@ -11,6 +11,42 @@
 <button class="nav" data-view="about">ⓘ <span>Launch readiness</span></button>
 </nav>
 <main>
+<section class="collector-dashboard">
+    <div class="collector-dashboard__status">
+        <span class="collector-dashboard__status-dot"></span>
+        TRAINER CONNECTED
+    </div>
+
+    <h1>Welcome back, Trainer.</h1>
+
+    <p>
+        Search Pokémon cards, build your collection, track your wishlist,
+        and discover market opportunities.
+    </p>
+
+    <div class="collector-dashboard__actions">
+        <button id="quickSearchCard" class="dashboard-action" type="button">
+            <span class="dashboard-action__icon">⌕</span>
+            <strong>Quick Search</strong>
+            <span>Find any Pokémon card.</span>
+        </button>
+
+        <button id="collectionCard" class="dashboard-action" type="button">
+            <span class="dashboard-action__icon">▦</span>
+            <strong>Collection</strong><span id="dashboardCollectionValue">0 cards tracked</span>
+        </button>
+
+        <button id="wishlistCard" class="dashboard-action" type="button">
+            <span class="dashboard-action__icon">☆</span>
+            <strong>Wishlist</strong><span id="dashboardWishlistValue">0 cards watched</span>
+        </button>
+
+        <button id="findsCard" class="dashboard-action" type="button">
+            <span class="dashboard-action__icon">◇</span>
+            <strong>Top Finds</strong><span id="dashboardFindsValue">Open deal scanner</span>
+        </button>
+    </div>
+</section>
 <section id="researchView" class="view active">
 <div class="hero"><div><p class="eyebrow">CARD MARKET RESEARCH</p><h1>Find the exact printing.<br>Understand its market.</h1><p>Search Pokémon cards, preserve public sales history, compare raw and graded markets, and track cards you own or want.</p></div><div id="dashboardStats" class="hero-stats"></div></div>
 <div class="workspace">
@@ -62,4 +98,8 @@
 </main></div>
 <div id="modal" class="modal hidden"><div class="modal-card"><button id="modalClose" class="modal-close">×</button><div id="modalBody"></div></div></div>
 <footer>Market research only. Verify card identity, condition, fees, and transaction details before buying or selling.</footer>
-<script src="/assets/app.js"></script></body></html>
+<script src="/assets/app.js"></script><script src="/assets/js/dashboard.js"></script></body></html>
+
+
+
+
