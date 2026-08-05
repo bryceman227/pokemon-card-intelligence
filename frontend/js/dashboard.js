@@ -46,8 +46,8 @@ class Dashboard {
                 "dashboardWishlistValue"
             );
 
-            const finds = document.getElementById(
-                "dashboardFindsValue"
+            const search = document.getElementById(
+                "dashboardSearchValue"
             );
 
             if (collection) {
@@ -60,11 +60,38 @@ class Dashboard {
                     `${data.watchlist_count} cards watched`;
             }
 
-            if (finds) {
-                finds.textContent = "Open deal scanner";
+            if (search) {
+                search.textContent =
+                    `${data.catalog_cards.toLocaleString()} cards searchable`;
             }
         } catch (error) {
             console.error("Dashboard statistics failed:", error);
+        }
+
+        await this.refreshTopFinds();
+    }
+
+    async refreshTopFinds() {
+        const finds = document.getElementById(
+            "dashboardFindsValue"
+        );
+
+        if (!finds) return;
+
+        try {
+            const data = await api("/api/deals");
+
+            const count =
+                data.summary?.candidates ??
+                data.items?.length ??
+                0;
+
+            finds.textContent =
+                count === 1
+                    ? "1 saved opportunity"
+                    : `${count} saved opportunities`;
+        } catch (error) {
+            finds.textContent = "Open deal scanner";
         }
     }
 }
